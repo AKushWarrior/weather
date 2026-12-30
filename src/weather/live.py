@@ -75,7 +75,7 @@ def newest_run(issue: datetime, last_step: int = int(gefs.STEPS[-1])) -> datetim
 def steps_for(leads: np.ndarray, width: int, run: datetime) -> list[int]:
     """The steps that windows at ``leads`` read, with the first three, which the latest reading is compared with, and
     those that tell a revision of NBM."""
-    wanted = {3, 6, 9, 12, *(int(h) for h in drift.hours_read(run).ravel())}
+    wanted = {3, 6, 9, 12, *(int(h) for h in drift.hours_read(run).ravel() if h > 0)}
     slow = np.array(gefs.SLOW)
     for lead in np.unique(leads):
         middle = min(max(lead + width / 2, gefs.STEPS[0] + 3), gefs.STEPS[-1] - 3)
@@ -176,11 +176,11 @@ def blend(run: datetime, table, steps: np.ndarray, first: int, last: int, width:
         used, hours, values = nbm.newest(store.nbm_run(run), table["icao"].to_list())
     except net.NotFound:
         return (np.full((last - first + 1, len(cases.BLEND), len(table)), np.nan, dtype=np.float32),
-                np.full((drift.SPANS, len(drift.CHANNELS)), np.nan),
+                np.full((drift.SPANS, len(drift.TIMES), len(drift.READS)), np.nan),
                 np.full((2, last - first + 1, len(table)), np.nan, dtype=np.float32))
     hours, values = hours + int((used - run) / timedelta(hours=1)), values.astype(np.float32)
     forecast = cases.forecast_windows(steps, first, last, width)
     keep = cases.usable(table)
     return (cases.blend_windows(hours, values, steps, forecast, first, last, width),
-            drift.contrast(run, hours, values[:, :, keep], steps[:, :, keep]),
+            drift.contrast(run, hours, values[:, :, keep], steps[:, :, keep], table["longitude"].to_numpy()[keep]),
             cases.blend_vectors(hours, values, steps, forecast, first, last, width))

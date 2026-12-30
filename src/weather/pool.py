@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import files, learn, live, net, past, urma, validate
+from . import files, learn, live, near, net, past, urma, validate
 from .cases import BAND_NAMES, hours_since, read_bulletins, read_vanes
 from .config import TrainConfig
 from .place import Sites
@@ -35,6 +35,8 @@ DEVELOPMENT, FINAL = (2021, 2022, 2023), (2024, 2025)
 #: The first season that each model for historical forecasts serves. It serves until the next one starts, and was taught only on
 #: the seasons before its own. The exception is the first, because the reforecast starts with its season.
 PAST = (*validate.EDITIONS, *DEVELOPMENT, *FINAL)
+#: Those that have a fit of what HRRR adds, which takes a season of forecasts to learn.
+NEAR_FROM = (*DEVELOPMENT[1:], *FINAL)
 
 
 def key_of(config: TrainConfig) -> str:
@@ -93,8 +95,26 @@ def past_weather(config: TrainConfig) -> dict[str, past.Past]:
     return _read(path)
 
 
-@lru_cache(maxsize=1)
-def _read(path: Path) -> dict[str, past.Past]:
+def near_name(first: int | None) -> str:
+    """The file with what HRRR adds to the model that ``serving`` names ``first``."""
+    return f"near-{'newest' if first is None else first}-1.npz"
+
+
+def hrrr_stage(config: TrainConfig, first: int | None) -> near.Near | None:
+    """What HRRR adds to the first two days of the model named ``first``, as in ``serving``. There is none for one that serves
+    issue times before July 2022, nor in a store without the file, and those forecasts do without HRRR."""
+    if first is not None and first not in NEAR_FROM:
+        return None
+    path = (Path(config.store) / "models" if config.store else net.cache_dir()) / near_name(first)
+    if not path.exists():
+        if config.store is not None or key_of(config) != key_of(TrainConfig()):
+            return None
+        _fetch(path.name, path)
+    return _read(path)
+
+
+@lru_cache(maxsize=4)
+def _read(path: Path):
     return files.load(path)
 
 

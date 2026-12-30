@@ -404,19 +404,12 @@ def past(first: int, development: str, final: str, turning: str, editions: str):
     root = Path(ROOT)
     read = lambda *names: pickle.loads(root.joinpath("runs", *names).read_bytes())
     if first in (*pool.DEVELOPMENT, *pool.FINAL):
-        scored = first in pool.FINAL
-        run, turned = (final, final) if scored else (development, turning or development)
-        pooled = read(run, f"{first}.pickle")
-        pooled.compass = read(turned, "parts", f"{first}_direction.pickle")
-        pooled.compass.apart = read(turned, "parts", f"{first}_direction_local.pickle")
-        pooled.local = read(run, f"{first}_local.pickle")
+        run, pooled = final if first in pool.FINAL else development, _season(root, first, development, final, turning)
         with np.load(root / "runs" / run / f"{first}_lessons.npz") as held:
             sites = Sites(*(held[f"site_{f}"] for f in Sites.__dataclass_fields__))
             lessons = {v: local.Lessons(**{f: held[f"{v}_train_{f}"] for f in local.Lessons.__dataclass_fields__}) for v in pooled.local}
             pooled.taught = tune.Taught(sites, held["trait"], held["network"], lessons)
         pool.attach_carriers(pooled, root)
-        newest = files.load(root / "release" / pool.FITTED)[0]
-        pooled.stage, pooled.nbm_bands = newest.stage, newest.nbm_bands
     else:
         parts = [read(editions, "parts", f"{first}_{v}.pickle") for v in ("t", "wind", "wet")]
         pooled = parts[0]
@@ -462,15 +455,116 @@ def past_corrections(name: str):
     return {"file": path.name, "megabytes": path.stat().st_size / 1e6}
 
 
+def _season(root, first: int, development: str, final: str, turning: str):
+    """The model that serves the season ``first``, with its layers for places."""
+    import pickle
+
+    from weather import files, pool
+
+    read = lambda *names: pickle.loads(root.joinpath("runs", *names).read_bytes())
+    run, turned = (final, final) if first in pool.FINAL else (development, turning or development)
+    pooled = read(run, f"{first}.pickle")
+    pooled.compass = read(turned, "parts", f"{first}_direction.pickle")
+    pooled.compass.apart = read(turned, "parts", f"{first}_direction_local.pickle")
+    pooled.local = read(run, f"{first}_local.pickle")
+    newest = files.load(root / "release" / pool.FITTED)[0]
+    pooled.stage, pooled.nbm_bands = newest.stage, newest.nbm_bands
+    pooled.compass.stage, pooled.compass.nbm_bands = pooled.stage["direction"], pooled.nbm_bands["direction"]
+    return pooled
+
+
+@app.function(image=image, volumes=MOUNT, cpu=16, memory=131072, timeout=2 * 3600)
+def near_table(name: str, first: int, development: str, final: str, turning: str):
+    """What the model of one season said of the cases that HRRR reaches."""
+    import time
+    from pathlib import Path
+
+    from weather import validate
+    from weather.config import TrainConfig
+
+    volume.reload()
+    start, path = time.time(), Path(ROOT) / "runs" / name / f"{first}_cases.parquet"
+    pooled = _season(Path(ROOT), first, development, final, turning)
+    made = validate.near_cases(ROOT, pooled, TrainConfig(threads=16), first, lambda *said: print(f"[{time.time() - start:6.0f} s] {first}:", *said, flush=True))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    made.write_parquet(path, compression="zstd")
+    volume.commit()
+    return first, made.shape, time.time() - start
+
+
+@app.function(image=image, volumes=MOUNT, cpu=16, memory=196608, timeout=2 * 3600, retries=2)
+def near_fold(name: str, first: int | None, hide: bool):
+    """Learn what HRRR adds from the seasons before ``first``, or from all of them. With ``hide``, leave stations out and score it
+    on ``first``."""
+    import pickle
+    import time
+    from pathlib import Path
+
+    import polars as pl
+
+    from weather import pool, validate
+    from weather.config import TrainConfig
+
+    volume.reload()
+    start, folder = time.time(), Path(ROOT) / "runs" / name
+
+    def log(*said):
+        print(f"[{time.time() - start:6.0f} s] {first or 'whole'}{' hidden' if hide else ''}:", *said, flush=True)
+
+    seasons = [y for y in (*pool.DEVELOPMENT, *pool.FINAL) if first is None or y < first]
+    made = validate.near_fit(pl.concat([pl.read_parquet(folder / f"{y}_cases.parquet") for y in seasons], how="diagonal_relaxed"), TrainConfig(threads=16), hide, log)
+    if hide:
+        validate.near_scores(made, pl.read_parquet(folder / f"{first}_cases.parquet")).write_parquet(folder / f"{first}_scores.parquet")
+    else:
+        (folder / f"{first or 'whole'}.pickle").write_bytes(pickle.dumps(made))
+    volume.commit()
+    return first, hide, time.time() - start
+
+
+@app.function(image=image, volumes=MOUNT, cpu=2, memory=16384, timeout=1800)
+def near_release(name: str):
+    """Write the files that a forecast with HRRR reads: one for each season it serves, and one for the newest model."""
+    import pickle
+    from pathlib import Path
+
+    from weather import files, pool
+
+    volume.reload()
+    folder, release, sizes = Path(ROOT) / "runs" / name, Path(ROOT) / "release", {}
+    for first in (*pool.NEAR_FROM, None):
+        path = release / pool.near_name(first)
+        files.save(path, pickle.loads((folder / f"{first or 'whole'}.pickle").read_bytes()))
+        sizes[path.name] = path.stat().st_size / 1e6
+    volume.commit()
+    return sizes
+
+
+@app.local_entrypoint()
+def near(name: str = "near", development: str = "dev", final: str = "final", turning: str = "", only: str = "", score: str = "2022,2023"):
+    """What HRRR adds to the first two days. Run ``jobs/extract.py::near`` first. ``score`` names the seasons to score it on."""
+    from weather import pool
+
+    if only in ("", "cases"):
+        asks = [(name, y, development, final, turning) for y in (*pool.DEVELOPMENT, *pool.FINAL)]
+        for done in near_table.starmap(asks, return_exceptions=True, order_outputs=False):
+            print(done, flush=True)
+    asks = [(name, int(y), True) for y in score.split(",") if y] if only in ("", "score") else []
+    asks += [(name, y, False) for y in (*pool.NEAR_FROM, None)] if only in ("", "fit") else []
+    for done in near_fold.starmap(asks, return_exceptions=True, order_outputs=False):
+        print(done, flush=True)
+    if only in ("", "fit", "release"):
+        print(near_release.remote(name), flush=True)
+
+
 @app.local_entrypoint()
 def release(development: str = "", final: str = "", only: str = "", variables: str = "t,wind,wet,direction", turning: str = "",
-            history: str = ""):
+            history: str = "", name: str = "whole"):
     if only in ("", "relief"):
         print(relief.remote(), flush=True)
     if only in ("", "fit", "whole"):
-        for done in whole.starmap([("whole", v) for v in variables.split(",")]):
+        for done in whole.starmap([(name, v) for v in variables.split(",")]):
             print(done, flush=True)
     if only in ("", "fit", "finish"):
-        print(finish.remote("whole", development, final, turning, history), flush=True)
+        print(finish.remote(name, development, final, turning, history), flush=True)
     if history and only in ("", "history"):
         print(past_corrections.remote(history), flush=True)

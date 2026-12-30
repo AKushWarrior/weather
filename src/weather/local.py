@@ -39,7 +39,7 @@ VARIABLES = ("t", "wind")
 BASIS = 8
 #: The log of wind speed plus 2 mph, centered and scaled to about one.
 _USUAL_LOG_WIND, _SPREAD_LOG_WIND = 2.2, 0.5
-_GROUND = ("rise_near", "rise_far", "relief", "water", "built_near", "built_far", "trees_near", "trees_far")
+LAY = ("rise_near", "rise_far", "relief", "water", "built_near", "built_far", "trees_near", "trees_far")
 #: Kinds of record, which differ in how much of their difference is theirs alone.
 AIRPORT, SITED, MONITOR, LOOSE = 0, 1, 2, 3
 KINDS = ("airport", "sited", "monitor", "loose")
@@ -59,7 +59,7 @@ def traits(table: pl.DataFrame, stands_out: np.ndarray) -> tuple[np.ndarray, tup
     height, lift = ground["height"], ground["height"] - table["model_height"].to_numpy()
     rough = np.mean([ground[f"rough_{i}"] for i in range(terrain.SECTORS)], axis=0)
     held = {"height": height / 1000, "lift": lift / 300, "lift_squared": (lift / 300) ** 2, "rough": rough,
-            "shore": np.exp(-ground["water_km"] / 2), **{f: ground[f] for f in _GROUND}}
+            "shore": np.exp(-ground["water_km"] / 2), **{f: ground[f] for f in LAY}}
     held |= {f"atlas_{i}": stands_out[:, i] for i in range(stands_out.shape[1])}
     return np.stack(list(held.values()), axis=1), tuple(held)
 

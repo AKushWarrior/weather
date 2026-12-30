@@ -32,9 +32,9 @@ The library needs Python 3.12 or later.
 pip install https://github.com/AKushWarrior/weather/archive/refs/heads/main.zip
 ```
 
-The first call downloads the shared model and a relief map of the country (96 MB together) to `~/.cache/weather`. To
-keep them elsewhere, set the `WEATHER_CACHE` environment variable. A forecast from a past date downloads the version of
-the model for that date, 14 to 28 MB, and past weather needs another 39 MB.
+The first call downloads the shared model and a relief map of the country (97 MB together) to `~/.cache/weather`. To
+keep them elsewhere, set the `WEATHER_CACHE` environment variable. Other parts come when you first use them: 17 MB for a
+forecast of the next two days, 14 to 46 MB for a forecast from a past date, and 39 MB for past weather.
 
 The files that the first call downloads aren't published yet, and until they are, it stops with an error. The
 [guide to training](docs/training.md) shows how to build them yourself.
@@ -67,6 +67,11 @@ forecast.to_frame()                         # all of it as one table
 Each forecast is for the three hours that begin at the time you ask for: the average temperature and wind, and the total
 precipitation. On my laptop, training took 6 seconds for six places and 24 seconds for a grid of 400. A forecast took 25
 to 60 seconds in both cases, because it reads the newest run of NOAA's global model and the latest station readings.
+
+A forecast also reads NOAA's 3 km model, the High-Resolution Rapid Refresh (HRRR), as far as it reaches. That is 45 hours
+after the start of the global model's run, or about a day and a half after you ask. In this example, 12 of the 16 times
+have it. It is the largest download: 430 MB here, beside 220 MB for everything else, and 30 seconds longer. To do
+without it, pass `hrrr=False`. The `forecast_from` column of the table names the sources of each row.
 
 ## Forecast from a past date
 
@@ -185,6 +190,7 @@ The forecasts and most of the readings come from NOAA:
 
 - The Global Ensemble Forecast System (GEFS), version 12, its reforecast, and the older reforecast that began in 1984
 - The National Blend of Models (NBM)
+- The High-Resolution Rapid Refresh (HRRR)
 - Hourly station readings from the Global Historical Climatology Network (GHCNh) and the National Weather Service API
 - The UnRestricted Mesoscale Analysis (URMA) and the Analysis of Record for Calibration (AORC)
 - The Meteorological Assimilation Data Ingest System (MADIS), which gathers other networks' stations

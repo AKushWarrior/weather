@@ -51,18 +51,21 @@ class Level:
         return np.exp(GRID.at(self.ratio, latitude, longitude) / 100)[version(hours)]
 
 
-def _url(hour: int, lead: int) -> str:
-    run = _EPOCH + timedelta(hours=int(hour) - lead)
-    return f"{URL}/hrrr.{run:%Y%m%d}/conus/hrrr.t{run:%H}z.wrfsfcf{lead:02d}.grib2"
+def _url(run: datetime, step: int) -> str:
+    return f"{URL}/hrrr.{run:%Y%m%d}/conus/hrrr.t{run:%H}z.wrfsfcf{step:02d}.grib2"
 
 
-def _read(hour: int, lead: int, wanted: tuple[str, ...]) -> list[np.ndarray] | None:
-    """Fields of the run that began ``lead`` hours before, or None if the archive lacks it."""
-    url = _url(hour, lead)
+def read(run: datetime, step: int, wanted: tuple[str, ...]) -> list[np.ndarray] | None:
+    """The fields of a run ``step`` hours after its start, or None if the archive lacks them."""
+    url = _url(run, step)
     try:
         return [decode_flat(net.get(url, span)) for span in net.spans(net.get(url + ".idx").decode(), wanted)]
     except net.NotFound:
         return None
+
+
+def _before(hour: int, lead: int) -> datetime:
+    return _EPOCH + timedelta(hours=int(hour) - lead)
 
 
 def fields(hours: np.ndarray, latitude: np.ndarray, longitude: np.ndarray, level: Level | None = None, lead: int = 1,
@@ -76,8 +79,8 @@ def fields(hours: np.ndarray, latitude: np.ndarray, longitude: np.ndarray, level
     # The grid's north leans from true north by this angle.
     lean = np.sin(np.radians(GRID.cone)) * np.radians(longitude - GRID.center)
 
-    def read(hour: int) -> np.ndarray:
-        found = _read(hour, lead, _FIELDS)
+    def one(hour: int) -> np.ndarray:
+        found = read(_before(hour, lead), lead, _FIELDS)
         if found is None:
             return np.full((4, len(latitude)), np.nan)
         t, x, y, gust = (GRID.at(f, latitude, longitude) for f in found)
@@ -86,7 +89,7 @@ def fields(hours: np.ndarray, latitude: np.ndarray, longitude: np.ndarray, level
         return out
 
     with ThreadPoolExecutor(parallel) as pool:
-        out = np.stack(list(pool.map(read, hours))).astype(np.float32)
+        out = np.stack(list(pool.map(one, hours))).astype(np.float32)
     if level is not None:
         out[:, 1:3] *= level.at(hours, latitude, longitude)[:, None].astype(np.float32)
     return out
@@ -94,13 +97,13 @@ def fields(hours: np.ndarray, latitude: np.ndarray, longitude: np.ndarray, level
 
 def speeds(hours: np.ndarray, lead: int = 1, parallel: int = 4) -> tuple[np.ndarray, np.ndarray]:
     """The sum of the wind speed at each cell over ``hours``, in m/s, and which of the hours the archive has."""
-    def read(hour: int) -> np.ndarray | None:
-        found = _read(hour, lead, _FIELDS[1:3])
+    def one(hour: int) -> np.ndarray | None:
+        found = read(_before(hour, lead), lead, _FIELDS[1:3])
         return None if found is None else np.hypot(*found)
 
     total, there = np.zeros((GRID.rows, GRID.columns)), []
     with ThreadPoolExecutor(parallel) as pool:
-        for speed in pool.map(read, hours):
+        for speed in pool.map(one, hours):
             there.append(speed is not None)
             if speed is not None:
                 total += speed

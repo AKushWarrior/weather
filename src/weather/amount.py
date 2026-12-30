@@ -94,7 +94,7 @@ class Amount:
         their number and the scatter."""
         y, basis = spread_out(total.astype(float), seed), _basis(frame, chance, season)
         weights = regress(basis[~late], y[~late])
-        start = _bounded(basis @ weights)
+        start = bounded(basis @ weights)
         settings = {**settings, "objective": "gamma", "metric": "gamma"}
 
         def grow(rows: np.ndarray, count: int, check: np.ndarray | None = None) -> lgb.Booster:
@@ -102,7 +102,7 @@ class Amount:
             if check is None:
                 return lgb.train(settings, data, count)
             against = lgb.Dataset(x[check], y[check], init_score=start[check], reference=data)
-            return lgb.train(settings, data, count, valid_sets=[against], callbacks=[lgb.early_stopping(40, verbose=False)])
+            return lgb.train(settings, data, count, valid_sets=[against], callbacks=[lgb.early_stopping(count, verbose=False)])
 
         held = np.flatnonzero(late)
         trial = grow(np.flatnonzero(~late), rounds, held)
@@ -116,20 +116,20 @@ class Amount:
                 by = moved[band[held] == b]
                 kept[b] = shares[np.argmin([deviance(y[some], np.exp(start[some] + s * by)) for s in shares])]
         log(f"amount: {len(y):,} windows, {count} trees, kept by lead {np.round(kept, 2).tolist()}")
-        mean = np.exp(_bounded(start[held] + kept[band[held]] * moved))
+        mean = np.exp(bounded(start[held] + kept[band[held]] * moved))
         return cls(weights, grow(np.arange(len(y)), count), kept, Scatter.fit(y[held], np.exp(start[held]), band[held]),
                    Scatter.fit(y[held], mean, band[held]), np.quantile(y, dist.LEVELS))
 
     def start(self, frame: dict[str, np.ndarray], chance: np.ndarray, season: np.ndarray) -> np.ndarray:
         """The log of the mean total given that some falls, by the regression. ``chance`` is that of the second stage."""
-        return _bounded(_basis(frame, chance, season) @ self.weights)
+        return bounded(_basis(frame, chance, season) @ self.weights)
 
     def grown(self, start: np.ndarray, x: np.ndarray, band: np.ndarray) -> np.ndarray:
         """The same by the trees."""
-        return _bounded(start + self.kept[band] * self.trees.predict(x, raw_score=True))
+        return bounded(start + self.kept[band] * self.trees.predict(x, raw_score=True))
 
 
-def _bounded(log_mean: np.ndarray) -> np.ndarray:
+def bounded(log_mean: np.ndarray) -> np.ndarray:
     """From the least a gauge records to 100 mm in a window. A regression on a log scale can run far past what it saw."""
     return np.clip(log_mean, np.log(LEAST), np.log(100.0))
 

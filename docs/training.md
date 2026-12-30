@@ -62,6 +62,12 @@ A piece that exists is skipped, so you can run any of these commands again to fi
    modal run --detach jobs/extract.py::guesses
    ```
 
+8. Read what HRRR's runs say of the training cases of the first two days:
+
+   ```bash
+   modal run --detach jobs/extract.py::near
+   ```
+
 ## Score the stages
 
 These commands train the model on what came before each test year, and score it there.
@@ -74,6 +80,15 @@ modal run --detach jobs/train.py::local_directions --name dev --seasons 2021,202
 
 Make every choice on these years. Then score the final two once, by running the same three commands with `--name final`
 and `--seasons 2024,2025`.
+
+HRRR's part in the first two days learns from forecasts of the models for all five test years, so it goes last. Run it
+after step 3 of the next section, which writes the choice of stages. The first command gathers those forecasts and
+scores nothing. The second scores the step on two development years, and on the final ones with `--score 2024,2025`:
+
+```bash
+modal run --detach jobs/train.py::near --development dev --final final --only cases
+modal run --detach jobs/train.py::near --only score --score 2022,2023
+```
 
 This command scores the corrections of past weather on the same development years:
 
@@ -118,6 +133,12 @@ modal run jobs/gusts.py::score --name history
    modal run --detach jobs/train.py::pasts --development dev --final final --editions editions
    ```
 
+5. Fit HRRR's part for each test year from the second on, and for forecasts issued today:
+
+   ```bash
+   modal run --detach jobs/train.py::near --only fit
+   ```
+
 The files go to the `release` folder of the volume:
 
 | File | Holds | Read by |
@@ -126,6 +147,7 @@ The files go to the `release` folder of the volume:
 | `atlas-1.npz` | The relief map | `train_weather_model` |
 | `past-1999-1.npz` and 12 more | The models for past issue times | `forecast_historical` |
 | `history-2.npz` | The corrections of past weather | `history` |
+| `near-newest-1.npz`, and `near-2022-1.npz` and 3 more | What HRRR adds to the first two days | Forecasts issued now, and past ones since July 2022 |
 
 To use a store on your own disk, copy the volume and pass its folder:
 

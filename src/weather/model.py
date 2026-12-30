@@ -12,7 +12,23 @@ from threading import Lock
 import numpy as np
 import polars as pl
 
-from . import amount, cases, direction, dist, drift, files, gefs, history, learn, live, local, onsite, terrain, validate
+from . import (
+    amount,
+    cases,
+    direction,
+    dist,
+    drift,
+    files,
+    gefs,
+    history,
+    learn,
+    live,
+    local,
+    near,
+    onsite,
+    terrain,
+    validate,
+)
 from . import features as traits
 from .cases import BLEND, FORECAST
 from .config import TrainConfig
@@ -137,6 +153,8 @@ class Forecast:
     #: The same for the layer that sets a location apart from the airports around it, which ``open_wind_speed`` and
     #: ``open_wind_direction`` do not use. It was learned from 2020 on, so it has for an issue time before July 2021.
     place_saw_later: bool = False
+    #: The forecast models each time and location draws on, such as ``GEFS, NBM, HRRR``, as ``(times, locations)``.
+    forecast_from: np.ndarray | None = None
 
     def wind_vector(self, open: bool = False) -> np.ndarray:
         """``(2, times, locations)``: the mean wind toward the east and toward the north, in mph. Its length is less than the
@@ -171,7 +189,8 @@ class Forecast:
                 **{f"precipitation_p{100 * q:g}": rain.quantile(float(q)).ravel() for q in quantiles},
                 **{name: rain.expected(function).ravel() for name, function in (of_precipitation or {}).items()}}
         return pl.DataFrame(out).with_columns(
-            weights_saw_later=self.weights_saw_later, place_saw_later=self.place_saw_later)
+            forecast_from=pl.Series(self.forecast_from.ravel().tolist(), dtype=pl.String), weights_saw_later=self.weights_saw_later,
+            place_saw_later=self.place_saw_later)
 
 
 def _toward(speed: np.ndarray, comes_from: np.ndarray) -> np.ndarray:
@@ -183,6 +202,8 @@ def _toward(speed: np.ndarray, comes_from: np.ndarray) -> np.ndarray:
 class _Served:
     """One pooled model with everything about the locations that no run changes."""
 
+    #: Its name, as ``pool.serving`` gives it.
+    first: int | None
     pooled: Pooled
     #: The locations, with the ground of the forecast model that this one was taught on.
     points: pl.DataFrame
@@ -223,7 +244,7 @@ class WeatherModel:
         self._held: dict[int | None, _Served] = {}
         self._lock = Lock()
 
-    def predict(self, target_times, issue_time: datetime | None = None) -> Forecast:
+    def predict(self, target_times, issue_time: datetime | None = None, hrrr: bool = True) -> Forecast:
         """Forecast the 3-hour window that starts at each of ``target_times``, from what was known at ``issue_time``.
 
         Times are in UTC. One with a zone is converted, and one without is taken as UTC. A window must start between 7 hours
@@ -235,28 +256,33 @@ class WeatherModel:
 
         The runs before September 24, 2020, are NOAA's reforecasts: a later model run again on the weather of the time, which
         does better than what NOAA had then. The years 2000 to 2019 have the model of 2020, and the rest that of 2012.
+
+        Windows that start up to 45 hours after the run began also draw on NOAA's 3 km HRRR model, for issue times from July
+        2022 on. It takes about 5 MB for each hour read, or up to 40 MB for one window. ``hrrr=False`` goes without it. Where a run
+        of HRRR is missing, the forecast is what it would be without, and ``forecast_from`` in the result says so.
         """
         issue = live.now() if issue_time is None else _utc(issue_time)
         run, lead = self._lead(issue, times := _times(target_times))
-        return self._from(self._serve(issue), issue, run, lead, times)
+        return self._from(self._serve(issue), issue, run, lead, times, hrrr=hrrr)
 
-    def forecast_current(self, target_times) -> Forecast:
+    def forecast_current(self, target_times, hrrr: bool = True) -> Forecast:
         """Forecast each of ``target_times`` from the newest run there is."""
-        return self.predict(target_times)
+        return self.predict(target_times, hrrr=hrrr)
 
-    def forecast_historical(self, issue_time: datetime, target_times) -> Forecast:
+    def forecast_historical(self, issue_time: datetime, target_times, hrrr: bool = True) -> Forecast:
         """Forecast each of ``target_times`` as it could have been forecast at ``issue_time``. ``predict`` says how far back
         that goes and what the model had learned from. For what the weather then was, call ``history``."""
-        return self.predict(target_times, issue_time)
+        return self.predict(target_times, issue_time, hrrr)
 
-    def forecast_batch(self, asks, quantiles=(0.1, 0.9), of_precipitation: dict | None = None, parallel: int = 4) -> pl.DataFrame:
+    def forecast_batch(self, asks, quantiles=(0.1, 0.9), of_precipitation: dict | None = None, parallel: int = 4,
+                       hrrr: bool = True) -> pl.DataFrame:
         """Forecasts for many combinations at once, each GEFS run read once.
 
         ``asks`` is a table with a row for each forecast: ``location``, the position of a location in the model;
         ``target_time``; and ``issue_time``, without which every forecast is current. What comes back is ``asks`` with the
         columns of ``Forecast.to_frame``, row for row. Where NOAA has lost the run of an issue time, they are null.
 
-        ``parallel`` is the number of runs read at a time.
+        ``parallel`` is the number of runs read at a time, and ``hrrr`` is as in ``predict``.
         """
         asks = asks if isinstance(asks, pl.DataFrame) else pl.DataFrame(asks)
         place = self._places(asks, "target_time")
@@ -278,7 +304,7 @@ class WeatherModel:
             (run, first), rows = group
             where = np.unique(place[rows])
             times = sorted({target[k] for k in rows})
-            made = self._from(self._serve_as(first), issue[rows[0]], run, _check(run, times), times, where)
+            made = self._from(self._serve_as(first), issue[rows[0]], run, _check(run, times), times, where, hrrr)
             at = {t: i for i, t in enumerate(times)}
             pick = np.array([at[target[k]] for k in rows]) * len(where) + np.searchsorted(where, place[rows])
             return made.to_frame(quantiles, of_precipitation)[pick].drop("location", "issue_time", "target_time").with_columns(_row=pl.Series(rows))
@@ -410,13 +436,13 @@ class WeatherModel:
         near = np.union1d(pooled.messenger.reach(ground.sites, ("gap_t", "gap_wind"), 16),
                           pooled.compass.messenger.reach(ground.sites, direction.GAPS[:1], 16))
         corrected = bool(np.any(self.correction.shift != 0) or np.any(self.correction.ratio != 1))
-        return _Served(pooled, points, apart, source.local, source.compass.apart, ground, network,
+        return _Served(first, pooled, points, apart, source.local, source.compass.apart, ground, network,
                        pooled.compass.know(ground, self.index, None), near, borrows or (first is not None and corrected))
 
     # One run ---------------------------------------------------------------------------------------------------------
 
     def _from(self, served: _Served, issue: datetime, run: datetime, lead: np.ndarray, times: list[datetime],
-              where: np.ndarray | None = None) -> Forecast:
+              where: np.ndarray | None = None, hrrr: bool = True) -> Forecast:
         """The forecast from one run, at the locations ``where`` or at all of them."""
         pooled, table, m, width = served.pooled, served.pooled.table, len(served.pooled.table), self.config.window
         first, last = cases.BANDS[0][0], cases.BANDS[-1][1]
@@ -439,27 +465,68 @@ class WeatherModel:
         chosen = np.arange(len(self.points)) if where is None else where
         batch = batch[np.isin(batch.point, chosen)]
         shape, out = (len(lead), len(chosen)), {}
-        for variable in learn.VARIABLES:
-            at, scale, levels = learn.answer(pooled, variable, batch, network)
+        # A station's own record already holds what its place does to the wind.
+        compass, away = replace(pooled.compass, apart=served.setting), self.index[batch.point] < 0
+        said = {variable: learn.answer(pooled, variable, batch, network) for variable in learn.VARIABLES}
+        way = direction.middle(compass, batch, known)
+        stage, held = self._hrrr(served, run, lead, chosen) if hrrr else (None, None)
+        if stage is not None:
+            held |= near.table(batch.frame, sites, self.trait, batch.point, said, *way)
+        used = np.zeros(len(batch), bool) if stage is None else near.reached(held)
+
+        def kinds(at_place: bool):
+            """The rows that HRRR reaches, and what they read as there."""
+            for kind, some in ((near.OWN, ~away), (near.PLACE if at_place else near.OPEN, away)):
+                rows = np.flatnonzero(used & some)
+                if len(rows):
+                    yield kind, rows, {k: v[rows] for k, v in held.items()}
+
+        def shaped(variable: str, at: np.ndarray, scale: np.ndarray, levels: np.ndarray, at_place: bool) -> np.ndarray:
+            at, scale, levels = (a.astype(float) for a in (at, scale, levels))
+            for kind, rows, f in kinds(at_place):
+                at[rows], scale[rows], levels[rows] = stage.amounts(
+                    variable, kind, f, at[rows], scale[rows], near.mean_of(variable, at[rows], scale[rows], levels[rows]))
+            return learn.quantiles(variable, at, scale, levels).reshape(*shape, -1)
+
+        for variable, (at, scale, levels) in said.items():
             if variable == "wet":
+                at, levels = at.astype(float), levels.astype(float)
+                for kind, rows, f in kinds(False):
+                    at[rows], levels[rows] = stage.rain(kind, f)
                 chance, given = 1 / (1 + np.exp(-at)), levels / 25.4
                 out[variable] = Total(amount.totals(chance, given).reshape(*shape, -1), chance.reshape(shape), given.reshape(*shape, -1))
                 continue
-            shaped = lambda at, wide, levels=levels, v=variable: learn.quantiles(v, at, wide, levels).reshape(*shape, -1)
             if variable == "wind":
-                out["open"] = Distribution(shaped(at, scale))
+                out["open"] = Distribution(shaped(variable, at, scale, levels, False))
             if variable in served.apart and variable in served.local:
                 at, scale = served.local[variable].move(batch, sites.longitude, served.apart[variable], at, scale)
-            q = shaped(at, scale)
+            q = shaped(variable, at, scale, levels, True)
             out[variable] = Distribution(q + self.correction.shift[chosen][None, :, None] if variable == "t"
                                          else q * self.correction.ratio[chosen][None, :, None])
-        # A station's own record already holds what its place does to the wind.
-        compass = replace(pooled.compass, apart=served.setting)
-        for name, trait in (("open_direction", None), ("direction", self.trait)):
-            center, below = direction.answer(compass, batch, known, trait, self.index < 0)
+        for name, at_place in (("open_direction", False), ("direction", True)):
+            center, below = direction.answer(compass, batch, known, self.trait if at_place else None, self.index < 0, way)
+            for kind, rows, f in kinds(at_place):
+                ahead, sure = way[0][:, rows], way[1][rows]
+                if kind == near.PLACE and compass.apart is not None:
+                    ahead, sure = direction.set_down(compass, batch[rows], sites, self.trait, ahead, sure)
+                center[rows], below[rows] = stage.direction(kind, f, direction.concentration(sure) * ahead)
             out[name] = Bearing(center.reshape(shape), below.reshape(*shape, -1))
+        blended = np.any([learn.has_nbm(batch, v) for v in learn.VARIABLES], axis=0)
+        drawn = np.array(["GEFS", "GEFS, NBM", "GEFS, HRRR", "GEFS, NBM, HRRR"])[blended + 2 * used]
         return Forecast(issue, run, times, out["t"], out["wind"], out["open"], out["direction"], out["open_direction"], out["wet"],
-                        cases.hours_since(issue) < pooled.until, served.place_saw_later)
+                        cases.hours_since(issue) < pooled.until, served.place_saw_later, drawn.reshape(shape))
+
+    def _hrrr(self, served: _Served, run: datetime, lead: np.ndarray, chosen: np.ndarray) -> tuple[near.Near | None, dict[str, np.ndarray]]:
+        """What HRRR adds to the forecasts of one model, and its columns for each lead and location."""
+        from .pool import hrrr_stage
+
+        if run < near.FIRST or lead.min() > near.LAST:
+            return None, {}
+        stage = hrrr_stage(self.config, served.first)
+        if stage is None:
+            return None, {}
+        at = served.points[chosen]
+        return stage, {k: v.ravel() for k, v in near.read(run, lead, at["latitude"].to_numpy(), at["longitude"].to_numpy()).items()}
 
     def _batch(self, run: datetime, lead: np.ndarray, windows: np.ndarray) -> Batch:
         n = windows.shape[2]
@@ -484,7 +551,7 @@ class WeatherModel:
         at_stations = at_stations[lead - cases.BANDS[0][0]]
         columns = {name: at_stations[:, k] for k, name in enumerate(BLEND)} | {"lead": lead[:, None]}
         excess = pooled.drift.excess(np.array([cases.hours_since(run)]), contrast[None])
-        drift.settle(columns, np.zeros((len(lead), 1), int), excess)
+        drift.settle(columns, np.zeros((len(lead), 1), int), excess, run.hour, pooled.table["longitude"].to_numpy())
         at_stations = np.stack([columns[name] for name in BLEND], axis=1)
         held = pooled.bulletins
         weights = [k.weights(sites)[0] for k in held.kriging]

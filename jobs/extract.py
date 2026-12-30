@@ -166,6 +166,24 @@ def levels(last: str = "2026-08"):
     print("hours by version", merge_level.remote(), flush=True)
 
 
+@app.function(image=image, volumes=MOUNT, cpu=4, memory=16384, timeout=2400, retries=2, max_containers=150, region="us-east")
+def near_part(init):
+    from weather import cases
+
+    return _timed(cases.build_near, init)
+
+
+@app.local_entrypoint()
+def near(limit: int = 0):
+    """What HRRR's runs say of the cases of the first two days. ``jobs/train.py::cases`` and ``directions`` go first."""
+    from weather import near as stage
+
+    asks = [i for i in _inits("operational") if i >= stage.FIRST][: limit or None]
+    done = list(near_part.map(asks, return_exceptions=True, order_outputs=False))
+    failed = [str(d)[:300] for d in done if isinstance(d, Exception)]
+    print(f"{len(done) - len(failed)} of {len(asks)} runs, {len(failed)} failed", *failed[:3], flush=True)
+
+
 @app.function(image=image, volumes=MOUNT, cpu=2, memory=6144, timeout=3600, retries=2, max_containers=60, region="us-east")
 def guess_part(base: str, path: str):
     from weather import store

@@ -675,8 +675,10 @@ def fit_trees(fitted: Fitted, batch: Batch, late: np.ndarray, network: Network, 
         if check is None:
             return lgb.train(how, data, rounds)
         against = lgb.Dataset(x[check], labels[check], init_score=start[check], reference=data)
+        # The best count over all rounds. After one or two seasons of training the error is nearly flat, and a rule that stops at
+        # the first pause picked anything from 18 to 655 trees for the same cases on different machines.
         return lgb.train(how, data, rounds, valid_sets=[against], feval=feval,
-                         callbacks=[lgb.early_stopping(40, verbose=False)])
+                         callbacks=[lgb.early_stopping(rounds, verbose=False)])
 
     trial = grow(early, None, config.most_trees, held)
     count = max(trial.best_iteration, 1)

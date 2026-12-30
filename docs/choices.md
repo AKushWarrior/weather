@@ -7,7 +7,7 @@ it.
 | Test years | Use |
 |---|---|
 | July 2021 to June 2024 | Development: every choice in this file |
-| July 2024 to June 2026 | Final: read once, after this file was committed |
+| July 2024 to June 2026 | Final: read once after these choices were committed, and once more after the changes near the end of this file |
 
 About 20 percent of the stations, in whole clusters, are left out of training. They are called unseen here.
 
@@ -168,6 +168,82 @@ unless it gains by 1.64 standard errors at places left out, and because it is ho
 - Trees learn at a rate of 0.06. I tried 0.15 on wind in the 2021 and 2022 test years. It trains faster, but in the
   2022 test year it was worse at unseen stations by 0.008 mph.
 - A calm wind report counts as a range from 0 to 2.9 mph.
+
+## Changes made after the first reading of the final years
+
+I read the final test years once, and then changed three things. Each change came from the development years alone, and no
+number from the final years entered into it. I committed this section before scoring the changed model on the final
+years. Those scores are a second reading of the same years, and the [results](results.md) give both.
+
+1. The correction for revisions of NBM is made apart for four times of day and four spans of lead time, with a slope from
+   west to east. After the revision of January 2023, one number for the whole country and day had left NBM's wind about
+   0.6 mph too low by day and 0.3 mph too high by night, over the first two days. The wind score at stations left out
+   fell from 2.072 to 2.069 mph in the second development year and from 2.024 to 2.011 mph in the third.
+2. The number of trees is the one with the lowest error over all 900 rounds. The old rule stopped at the first 40 rounds
+   without a gain. After one year of training the error is nearly flat, so that rule stopped early by chance. Waiting for
+   100 rounds didn't cure it: in the first development year the same settings gave 18 trees in one run and 655 in another,
+   and scores of 2.978 and 2.926 °F at stations left out. With the rule kept here, two runs gave 2.929 and 2.926 °F,
+   against 2.968 °F before the change. It also took 0.02 degrees off the error in direction in the third year. Every other
+   change is no larger than two runs of the same settings can differ by, which is about 0.006 °F for temperature.
+3. HRRR joins the forecast for windows that start up to 45 hours after the GEFS run. The next section has its scores.
+
+A limit of 2,500 trees in place of 900 lowered the wind score by 0.007 mph at stations trained on, and changed nothing
+at stations left out (+0.0008 [-0.0000, +0.0016]). I kept 900, because most places have no station.
+
+## HRRR in the first two days
+
+HRRR took its present form in December 2020, so its part of the model learns from the 2021 test year on and was scored on
+the 2022 and 2023 test years. The tables compare the forecast without it and with it, by hours after the start of the
+GEFS run. Stations away from airports were all left out of training. Every difference is a gain, and every interval
+excludes zero, so I kept it for all five.
+
+| Variable | Stations | Without, 7 to 23 h | With | Difference | Without, 24 to 45 h | With | Difference |
+|---|---|---|---|---|---|---|---|
+| Temperature, °F | Airports left out | 1.626 | 1.486 | -0.140 [-0.147, -0.133] | 1.781 | 1.686 | -0.094 [-0.104, -0.084] |
+| Temperature, °F | Airports trained on | 1.237 | 1.176 | -0.060 [-0.064, -0.057] | 1.451 | 1.397 | -0.054 [-0.059, -0.049] |
+| Temperature, °F | Mounted to a standard | 2.033 | 1.808 | -0.225 [-0.245, -0.206] | 2.122 | 1.940 | -0.182 [-0.199, -0.167] |
+| Temperature, °F | City air monitors | 1.731 | 1.581 | -0.150 [-0.172, -0.128] | 1.840 | 1.714 | -0.126 [-0.149, -0.101] |
+| Temperature, °F | Other networks | 1.793 | 1.641 | -0.152 [-0.166, -0.140] | 1.893 | 1.774 | -0.119 [-0.133, -0.105] |
+| Wind speed, mph | Airports left out | 1.663 | 1.540 | -0.124 [-0.132, -0.116] | 1.718 | 1.642 | -0.076 [-0.088, -0.066] |
+| Wind speed, mph | Airports trained on | 1.304 | 1.218 | -0.086 [-0.095, -0.077] | 1.407 | 1.339 | -0.068 [-0.077, -0.059] |
+| Wind speed, mph | Mounted to a standard | 1.947 | 1.772 | -0.175 [-0.187, -0.163] | 1.967 | 1.824 | -0.144 [-0.154, -0.134] |
+| Wind speed, mph | City air monitors | 1.621 | 1.360 | -0.261 [-0.283, -0.239] | 1.608 | 1.379 | -0.229 [-0.247, -0.212] |
+| Wind direction, degrees | Airports left out | 20.66 | 19.36 | -1.30 [-1.37, -1.22] | 22.02 | 21.30 | -0.72 [-0.80, -0.64] |
+| Wind direction, degrees | Airports trained on | 15.85 | 15.51 | -0.34 [-0.37, -0.31] | 17.62 | 17.43 | -0.18 [-0.22, -0.14] |
+| Wind direction, degrees | Mounted to a standard | 30.83 | 29.04 | -1.79 [-1.91, -1.67] | 31.32 | 30.24 | -1.08 [-1.17, -0.99] |
+| Wind direction, degrees | City air monitors | 29.57 | 28.30 | -1.27 [-1.48, -1.07] | 30.73 | 29.87 | -0.86 [-1.01, -0.69] |
+| Chance of precipitation | Airports left out | 0.148 | 0.140 | -0.009 [-0.010, -0.007] | 0.154 | 0.150 | -0.004 [-0.006, -0.003] |
+| Chance of precipitation | Airports trained on | 0.147 | 0.138 | -0.009 [-0.010, -0.008] | 0.160 | 0.155 | -0.005 [-0.006, -0.005] |
+| Precipitation, 0.01 inch | Airports left out | 0.605 | 0.580 | -0.025 [-0.030, -0.020] | 0.618 | 0.608 | -0.011 [-0.015, -0.006] |
+| Precipitation, 0.01 inch | Airports trained on | 0.754 | 0.717 | -0.038 [-0.043, -0.033] | 0.810 | 0.791 | -0.018 [-0.022, -0.015] |
+
+The next table has the percentage of outcomes inside the central 80 percent interval.
+
+| Variable | Stations | Without, 7 to 23 h | With | Without, 24 to 45 h | With |
+|---|---|---|---|---|---|
+| Temperature | Airports left out | 81.8 | 78.6 | 80.8 | 77.7 |
+| Temperature | Airports trained on | 79.4 | 78.2 | 78.8 | 78.6 |
+| Temperature | Mounted to a standard | 78.3 | 79.0 | 77.6 | 78.1 |
+| Temperature | City air monitors | 83.2 | 83.6 | 82.3 | 82.6 |
+| Temperature | Other networks | 82.1 | 81.7 | 81.4 | 80.9 |
+| Wind speed | Airports left out | 80.3 | 77.1 | 79.8 | 75.9 |
+| Wind speed | Airports trained on | 78.8 | 79.2 | 78.7 | 79.0 |
+| Wind speed | Mounted to a standard | 81.2 | 76.2 | 80.8 | 75.7 |
+| Wind speed | City air monitors | 81.7 | 79.2 | 81.6 | 78.3 |
+| Wind direction | Airports left out | 79.4 | 77.0 | 79.0 | 76.4 |
+| Wind direction | Airports trained on | 79.0 | 77.2 | 78.3 | 77.1 |
+| Wind direction | Mounted to a standard | 73.4 | 76.5 | 76.2 | 76.7 |
+| Wind direction | City air monitors | 77.6 | 81.3 | 78.9 | 80.4 |
+
+With HRRR, the intervals for wind speed and direction are too narrow at most stations left out. They hold about 76 to 77
+percent, and at airports left out about 76 percent past the first day. I aimed for 77 to 83. The temperature intervals
+were narrower still at first, at 74 to 75 percent at airports left out. I had set their width after each year's average
+error was taken out, but a new year brings an error of its own. Leaving that error in raised them to about 78 percent
+and lowered the score by 0.004 °F.
+
+I also tried teaching HRRR's own forecast on other weeks as well as other stations, so that its weight in the mix came
+from errors more like a new year's. That lowered the wind score away from airports by 0.007 to 0.008 mph in both test
+years, and raised it by 0.002 mph at airports and 0.001 to 0.006 °F for temperature. I left it out.
 
 ## What I had already seen
 

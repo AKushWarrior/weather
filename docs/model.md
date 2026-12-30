@@ -1,8 +1,8 @@
 # How the model works
 
-The model corrects NOAA's own forecasts. It reads the Global Ensemble Forecast System (GEFS) and the National Blend of
-Models (NBM), learns the errors they make at each kind of place, and returns a full distribution for each window. It
-does not simulate the atmosphere.
+The model corrects NOAA's own forecasts. It reads the Global Ensemble Forecast System (GEFS), the National Blend of
+Models (NBM), and, for about the first two days, the High-Resolution Rapid Refresh (HRRR). It learns the errors they
+make at each kind of place and returns a full distribution for each window. It does not simulate the atmosphere.
 
 One model covers the whole country and every lead time. A thin layer on top of it is fitted to your points when you
 call `train_weather_model`.
@@ -35,7 +35,10 @@ neighbors. Your points are nearly always in that position.
 
 NOAA revises NBM about once a year, and a revision can shift its wind by 2 to 4 mph overnight. The model compares NBM
 with GEFS across all stations in each run. When the two stand further apart than weather makes them, the extra
-difference is removed before the model reads NBM.
+difference is removed before the model reads NBM. The comparison is made apart for four times of day and four spans of
+lead time, with a slope from west to east, because a revision doesn't shift the wind alike everywhere. The one of January
+2023 raised it by 2.6 mph at 06 UTC and by 1.7 mph at 18 UTC in the first two days, by more in the East than in the West,
+and by 3.5 to 4.3 mph from the fourth day on. It lasted until May 2024.
 
 ## Wind direction
 
@@ -48,6 +51,34 @@ comes from NOAA's 2.5 km analysis, which shows how each valley and shore bends t
 around it. Trees then correct the direction and its spread from the state of the air and the ground.
 
 The distribution is for the wind when it has a direction. Stations report none when the air is calm.
+
+## The first two days
+
+GEFS has one value for about every 50 km. NOAA's High-Resolution Rapid Refresh (HRRR) has one for every 3 km, so it sees
+hills, shores, and lines of storms that GEFS can't. Its longest runs reach 48 hours. A last step reads them for windows
+that start up to 45 hours after the GEFS run.
+
+HRRR errs in ways of its own, and they stay much the same from year to year. It runs cold on city nights, for example. So
+trees first turn it into a forecast for the point: they read HRRR's fields around it, the hour, the season, and the
+ground, and learn from readings what HRRR gets wrong. The step then moves the finished forecast of the stages before it
+toward this one. How far depends on lead time, time of day, season, and on how far apart the two are. The step moves whole
+distributions, for all four things the model forecasts. An airport with its own record, open ground, and a place each have
+weights of their own.
+
+The weights have no constant for temperature and wind. An earlier version had one, and it learned to cancel an error that
+the other stages made in its first training year. They stopped making most of that error, and the constant went on
+canceling it, which left city nights 1 °F too cold.
+
+The width of the distribution comes from the step's own errors on forecasts it did not learn from. For temperature, each
+year's average error stays in them, because the next year will have one of its own.
+
+Two runs of HRRR go in: the one that starts with the GEFS run, and one that starts 4 hours later and reaches the first
+windows, those that start up to 19 hours after the GEFS run. Both are out by the time a forecast can use that GEFS run.
+
+HRRR took its present form in December 2020, and the step learns only from forecasts made since then. It serves issue
+times from July 2022 on. Each test year has a version that learned from the years before it. If NOAA's archive lacks a
+run, that window keeps the forecast of the earlier stages. The `forecast_from` field names what each row drew on, such as
+`GEFS, NBM, HRRR`. To go without HRRR, pass `hrrr=False`.
 
 ## Forecasts from past dates
 

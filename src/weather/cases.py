@@ -19,6 +19,7 @@ from . import climate, drift, files, gefs, stations, store, windows
 from .place import Kriging, Sites, settle
 
 EPOCH = datetime(1970, 1, 1)
+SEASON_START = 7  # A season runs from July 1, which keeps each winter whole.
 #: Hours from the start of the run to the start of the window: the first and last of each lead band.
 BANDS = ((7, 23), (24, 71), (72, 167), (168, 263), (264, 381))
 BAND_NAMES = ("6-24 h", "24-72 h", "72-168 h", "168-264 h", "264-384 h")
@@ -49,6 +50,14 @@ def usable(table: pl.DataFrame) -> np.ndarray:
 
 def hours_since(when: datetime) -> int:
     return int((when - EPOCH) / timedelta(hours=1))
+
+
+def season(hours: np.ndarray) -> np.ndarray:
+    """The year in which the season of each time (hours since 1970) began."""
+    stamps = np.asarray(hours).astype("datetime64[h]")
+    year = stamps.astype("datetime64[Y]").astype(int) + 1970
+    month = stamps.astype("datetime64[M]").astype(int) % 12 + 1
+    return np.where(month >= SEASON_START, year, year - 1)
 
 
 def to_us(values: np.ndarray) -> np.ndarray:
@@ -248,20 +257,22 @@ def read_blend(root: str | Path, init: datetime, steps: np.ndarray, first: int, 
 def build_contrasts(root: str | Path, year: int) -> str:
     """Write how NBM stood against GEFS in each run of one year, which is what ``drift`` reads. No reading is involved."""
     root = Path(root)
-    keep = usable(pl.read_parquet(root / "stations.parquet"))
+    table = pl.read_parquet(root / "stations.parquet")
+    keep = usable(table)
+    longitude = table["longitude"].to_numpy()[keep]
     inits = [i for i in store.operational_inits() if i.year == year]
 
     def one(init: datetime) -> np.ndarray:
         steps, held = read_steps(root, "operational", init), _bulletins(root, init)
         if steps is None or held is None:
-            return np.full((drift.SPANS, len(drift.CHANNELS)), np.nan)
-        return drift.contrast(init, held[0], held[1][:, :, keep], steps[:, :, keep])
+            return np.full((drift.SPANS, len(drift.TIMES), len(drift.READS)), np.nan)
+        return drift.contrast(init, held[0], held[1][:, :, keep], steps[:, :, keep], longitude)
 
     with ThreadPoolExecutor(4) as pool:
         seen = list(pool.map(one, inits))
-    np.savez(root / "cases" / f"operational_{year}_contrast.npz", init=np.array([hours_since(i) for i in inits]),
+    np.savez(root / "cases" / f"operational_{year}_contrasts.npz", init=np.array([hours_since(i) for i in inits]),
              seen=np.array(seen))
-    return f"contrasts {year}: {int(np.isfinite(seen).all((1, 2)).sum())} of {len(inits)} runs"
+    return f"contrasts {year}: {int(np.isfinite(np.array(seen)[:, :, [0, 2]]).all((1, 2, 3)).sum())} of {len(inits)} runs"
 
 
 class Observations:
@@ -681,3 +692,28 @@ def build_tally(root: str | Path, year: int, width: int = 3) -> str:
     values = {name: climate.tally(start, v).astype(np.float32) for name, v in (("t", t), ("wind", wind), ("wet", wet))}
     np.savez_compressed(path, **values)
     return f"tally {year}: {int(values['t'][0].sum())} windows"
+
+
+def build_near(root: str | Path, init: datetime) -> int:
+    """Write what HRRR's runs say of every case of one GEFS run that they reach, at the stations and at each of
+    ``store.PLACE_SETS``, and return how many cases that is."""
+    from . import near
+
+    root, parts, tables = Path(root), [], []
+    for kind, name in (("operational", "stations"), *((s, s) for s in store.PLACE_SETS)):
+        path = root / "cases" / f"{kind}_{init.year}.parquet"
+        if not path.exists():
+            continue
+        shift = sum(len(t) for t in tables)
+        tables.append(pl.read_parquet(root / f"{name}.parquet", columns=["latitude", "longitude"]))
+        held = pl.scan_parquet(path).filter(pl.col("init") == hours_since(init), pl.col("lead") <= near.LAST).select("station", "init", "lead").collect()
+        parts.append(held.with_columns(pl.col("station", "init", "lead").cast(pl.Int32), kind=pl.lit(kind), at=pl.col("station").cast(pl.Int64) + shift))
+    held, where = pl.concat(parts), pl.concat(tables)
+    if not held.height:
+        return 0
+    lead, row = np.unique(held["lead"].to_numpy(), return_inverse=True)
+    said, at = near.read(init, lead, where["latitude"].to_numpy(), where["longitude"].to_numpy()), held["at"].to_numpy()
+    path = root / "hrrr_ahead" / f"{init:%Y%m%d%H}.parquet"
+    path.parent.mkdir(exist_ok=True)
+    held.drop("at").with_columns(**{k: pl.Series(v[row, at]) for k, v in said.items()}).write_parquet(path, compression="zstd")
+    return held.height

@@ -142,6 +142,11 @@ def resultant(kappa: np.ndarray) -> np.ndarray:
     return i1e(kappa) / i0e(kappa)
 
 
+def sureness(eta: np.ndarray) -> np.ndarray:
+    """The mean cosine about the center of evidence ``(2, cases)``."""
+    return resultant(np.clip(np.hypot(*eta), 0, _MOST_SURE))
+
+
 @lru_cache(maxsize=1)
 def _inverse() -> tuple[np.ndarray, np.ndarray]:
     kappa = np.concatenate([[0.0], np.geomspace(1e-3, _MOST_SURE, 4000)])
@@ -657,7 +662,7 @@ def third(fitted: Compass, x: np.ndarray, eta: np.ndarray, lead: np.ndarray) -> 
 def _turn(eta: np.ndarray, ahead: np.ndarray, aside: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     center = unit(eta)
     center = np.where((center == 0).all(0), np.array([[0.0], [1.0]]), center)
-    along, across = resultant(np.clip(np.hypot(*eta), 0, _MOST_SURE)) + ahead, aside
+    along, across = sureness(eta) + ahead, aside
     moved = along * center + across * clockwise(center)
     return unit(moved), np.clip(np.hypot(along, across), 0.0, 0.995)
 
@@ -718,7 +723,7 @@ def train(ground: Ground, stations: np.ndarray, past: Batch | None, recent: Batc
             continue
         rows = np.flatnonzero(late & np.isfinite(recent.frame["y_direction"]) & has_nbm(recent, source))
         eta = made[which].predict(evidence(recent[rows], known, which))
-        out.nbm_spread[which] = Spread.fit(resultant(np.clip(np.hypot(*eta), 0, _MOST_SURE)), off(unit(eta), outcome(recent, rows)),
+        out.nbm_spread[which] = Spread.fit(sureness(eta), off(unit(eta), outcome(recent, rows)),
                                            recent.frame["lead"][rows], recent.mode[rows])
     log("direction: parents fitted")
     for which in ("gefs", "blend") if "blend" in made else ("gefs",):
@@ -755,7 +760,7 @@ def _grow(fitted: Compass, batch: Batch, late: np.ndarray, known: Known, config:
     eta, push = place(fitted, batch, known)
     x = np.concatenate([features(batch[c], known, eta[:, c], push[:, c]) for c in
                         (slice(a, a + 500_000) for a in range(0, len(batch), 500_000))])
-    miss, start = off(unit(eta), truth), resultant(np.clip(np.hypot(*eta), 0, _MOST_SURE))
+    miss, start = off(unit(eta), truth), sureness(eta)
     left = np.cos(miss) - start, np.sin(miss)
     settings = {"objective": "l2", "metric": "l2", "learning_rate": config.learning_rate, "num_leaves": config.leaves,
                 "min_data_in_leaf": config.leaf_cases, "feature_fraction": 0.6, "bagging_fraction": 0.6, "bagging_freq": 1,
@@ -766,7 +771,7 @@ def _grow(fitted: Compass, batch: Batch, late: np.ndarray, known: Known, config:
     for y in left:
         data = lgb.Dataset(x[early], y[early])
         trial = lgb.train(settings, data, config.most_trees, valid_sets=[lgb.Dataset(x[held], y[held], reference=data)],
-                          callbacks=[lgb.early_stopping(40, verbose=False)])
+                          callbacks=[lgb.early_stopping(config.most_trees, verbose=False)])
         count = max(trial.best_iteration, 1)
         moved.append(trial.predict(x[held], num_iteration=count))
         grown.append(lgb.train(settings, lgb.Dataset(x, y), count))
@@ -792,7 +797,7 @@ def middle(fitted: Compass, batch: Batch, known: Known) -> tuple[np.ndarray, np.
                 eta[:, rows] = getattr(fitted, which).predict(evidence(batch[rows], known, which))
     else:
         eta, push = place(fitted, batch, known)
-    center, sure = unit(eta), resultant(np.clip(np.hypot(*eta), 0, _MOST_SURE))
+    center, sure = unit(eta), sureness(eta)
     if fitted.stage in ("stage_3", "stage_4"):
         for at in range(0, n, 500_000):
             cut = slice(at, at + 500_000)
@@ -801,7 +806,7 @@ def middle(fitted: Compass, batch: Batch, known: Known) -> tuple[np.ndarray, np.
     rows = np.flatnonzero(np.isin(band(batch.frame["lead"]), fitted.nbm_bands) & reach)
     if len(rows):
         eta = fitted.nbm.predict(evidence(batch[rows], known, "nbm"))
-        center[:, rows], sure[rows] = unit(eta), resultant(np.clip(np.hypot(*eta), 0, _MOST_SURE))
+        center[:, rows], sure[rows] = unit(eta), sureness(eta)
     return center, sure
 
 
@@ -817,11 +822,11 @@ def families(fitted: Compass, lead: np.ndarray, mode: np.ndarray):
 
 
 def answer(fitted: Compass, batch: Batch, known: Known, trait: np.ndarray | None = None, apart: np.ndarray | None = None,
-           ) -> tuple[np.ndarray, np.ndarray]:
+           made: tuple[np.ndarray, np.ndarray] | None = None) -> tuple[np.ndarray, np.ndarray]:
     """The forecast to give a caller: the center in degrees, and ``(cases, EDGES)`` chances of an angle from it of at most
     each edge. With ``trait``, the ground at each point as ``local.traits`` describes it, the points that ``apart`` marks get
-    the direction at the place itself. The rest get that over open ground."""
-    center, sure = middle(fitted, batch, known)
+    the direction at the place itself. The rest get that over open ground. ``made`` is what ``middle`` gives, if it is known."""
+    center, sure = middle(fitted, batch, known) if made is None else (made[0].copy(), made[1])
     below = np.empty((len(batch), len(EDGES)))
     for rows, family in families(fitted, batch.frame["lead"], batch.mode):
         below[rows] = family.cumulative(sure[rows])
@@ -840,7 +845,7 @@ def set_down(fitted: Compass, batch: Batch, sites: Sites, trait: np.ndarray, cen
     layer = fitted.apart
     held = layer.carry(sites) if held is None else held
     eta = layer.move(batch, sites.longitude, held, trait, concentration(sure) * center)
-    return unit(eta), resultant(np.clip(np.hypot(*eta), 0, _MOST_SURE))
+    return unit(eta), sureness(eta)
 
 
 def near_by(fitted: Compass, lead: np.ndarray):
@@ -912,7 +917,7 @@ class Setting:
             for a in range(0, len(batch), 500_000))))
         weigh = fit(_weighed(batch[some], first[:, some], axes[:, some], push[:, some]), truth[:, some], weight[some])
         last = weigh.predict(_weighed(batch, first, axes, push))
-        family = Spread.fit(resultant(np.clip(np.hypot(*last), 0, _MOST_SURE)), off(unit(last), truth), batch.frame["lead"], batch.mode)
+        family = Spread.fit(sureness(last), off(unit(last), truth), batch.frame["lead"], batch.mode)
         log("direction: weights " + ", ".join(f"{n} {v[0]:.2f}" for n, v in weigh.fixed.items()))
         return cls(center, spread, trust, effects, weigh, family)
 
@@ -966,7 +971,7 @@ def forecasts(fitted: Compass, batch: Batch, known: Known) -> dict[str, dict]:
             if some.any():
                 nbm = part[some]
                 eta = getattr(fitted, which).predict(evidence(nbm, known, which))
-                sure = resultant(np.clip(np.hypot(*eta), 0, _MOST_SURE))
+                sure = sureness(eta)
                 for here, family in fitted.nbm_spread[which].groups(nbm.frame["lead"], nbm.mode):
                     add(name, rows[some][here], unit(eta[:, here]), sure[here], family or by_cosine())
         eta, push = place(fitted, part, known)
