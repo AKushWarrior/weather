@@ -1,8 +1,11 @@
 # Results on years and stations the model never saw
 
-I scored the model once on two final test years, July 2024 to June 2026, after every choice in the [choices made before
-the final test](choices.md) was committed. It trained only on the years before each one, with a gap of 16 days. About a
-fifth of the stations, in whole clusters, were left out of training altogether.
+I scored the model on two final test years, July 2024 to June 2026, after every choice in the [choices made before the
+final test](choices.md) was committed. It trained only on the years before each one, with a gap of 16 days. About a fifth
+of the stations, in whole clusters, were left out of training altogether.
+
+This page has the second reading of those years. I read them once, changed three things on the evidence of earlier years
+alone, committed the changes, and read them again. The section on the two readings compares them.
 
 The model passes each test it was built for:
 
@@ -12,8 +15,9 @@ The model passes each test it was built for:
 - Its central 80 percent intervals hold 78 to 80 percent of outcomes in every lead band.
 
 Two results count against it. A station's own NBM bulletin forecasts that station's wind better than the model does when
-the model has never seen the station, and its temperature better in the first three days. And the last stage of the wind
-model, which helped on the development years, made the final years slightly worse.
+the model has never seen the station, and its temperature better in the first three days. That comparison leaves out
+HRRR. And with HRRR, the temperature intervals are too narrow at some stations left out: they hold 75 to 76 percent of
+outcomes at airports and at stations mounted to a standard.
 
 ## Terms
 
@@ -27,51 +31,54 @@ model, which helped on the development years, made the final years slightly wors
 
 ## All lead times together
 
-The table has the model's score minus each other forecast's, so a negative number is a gain. About 460 of the airports
-were left out, and the test has 4.3 million forecasts of temperature.
+The tables up to the one for places away from airports have the forecast without the High-Resolution Rapid Refresh
+(HRRR), which has a section of its own.
+
+The first table has the model's score minus each other forecast's, so a negative number is a gain. About 460 of the
+airports were left out, and the test has 4.3 million forecasts of temperature.
 
 | Variable | Stations | Minus raw GEFS | Minus stage 1 | Minus NBM |
 |---|---|---|---|---|
-| Temperature, °F | Left out | -0.873 [-0.909, -0.840] | -0.159 [-0.171, -0.147] | -0.174 [-0.185, -0.163] |
-| Temperature, °F | Trained on | -0.864 [-0.898, -0.832] | -0.179 [-0.193, -0.166] | -0.196 [-0.208, -0.184] |
-| Wind speed, mph | Left out | -0.537 [-0.554, -0.521] | -0.054 [-0.058, -0.051] | -0.060 [-0.064, -0.055] |
-| Wind speed, mph | Trained on | -0.950 [-0.975, -0.925] | -0.116 [-0.120, -0.112] | -0.105 [-0.111, -0.100] |
-| Wind direction, degrees | Left out | -3.69 [-3.81, -3.57] | -0.79 [-0.82, -0.75] | -2.31 [-2.38, -2.25] |
-| Wind direction, degrees | Trained on | -4.40 [-4.53, -4.28] | -1.61 [-1.65, -1.57] | -2.33 [-2.40, -2.26] |
+| Temperature, °F | Left out | -0.874 [-0.909, -0.840] | -0.160 [-0.171, -0.149] | -0.174 [-0.186, -0.163] |
+| Temperature, °F | Trained on | -0.864 [-0.896, -0.828] | -0.179 [-0.192, -0.166] | -0.195 [-0.207, -0.183] |
+| Wind speed, mph | Left out | -0.542 [-0.559, -0.524] | -0.057 [-0.060, -0.054] | -0.059 [-0.062, -0.055] |
+| Wind speed, mph | Trained on | -0.959 [-0.983, -0.934] | -0.122 [-0.127, -0.117] | -0.110 [-0.115, -0.106] |
+| Wind direction, degrees | Left out | -3.71 [-3.82, -3.60] | -0.81 [-0.84, -0.78] | -2.31 [-2.38, -2.24] |
+| Wind direction, degrees | Trained on | -4.42 [-4.55, -4.28] | -1.61 [-1.65, -1.57] | -2.31 [-2.39, -2.24] |
 | Chance of precipitation | Left out | -0.090 [-0.096, -0.085] | -0.002 [-0.003, -0.002] | -0.012 [-0.013, -0.011] |
-| Chance of precipitation | Trained on | -0.105 [-0.114, -0.097] | -0.004 [-0.004, -0.003] | -0.013 [-0.014, -0.012] |
-| Precipitation, 0.01 inch | Left out | -0.150 [-0.160, -0.139] | -0.006 [-0.007, -0.005] | no amount |
-| Precipitation, 0.01 inch | Trained on | -0.180 [-0.195, -0.164] | -0.009 [-0.010, -0.008] | no amount |
+| Chance of precipitation | Trained on | -0.105 [-0.114, -0.097] | -0.004 [-0.004, -0.004] | -0.013 [-0.014, -0.012] |
+| Precipitation, 0.01 inch | Left out | -0.150 [-0.160, -0.140] | -0.006 [-0.007, -0.005] | no amount |
+| Precipitation, 0.01 inch | Trained on | -0.180 [-0.196, -0.164] | -0.009 [-0.010, -0.008] | no amount |
 
 For temperature and wind, every interval against raw GEFS and stage 1 also excludes zero within each lead band. The
-closest is wind at stations left out, 7 to 11 days ahead: -0.041 [-0.048, -0.035] mph against stage 1.
+closest is temperature at stations left out, 11 to 16 days ahead: -0.108 [-0.146, -0.070] °F against stage 1.
 
 ## By lead time, at stations left out
 
 | Variable | Lead | Model | Raw GEFS | Stage 1 | Calibrated NBM | Model minus NBM |
 |---|---|---|---|---|---|---|
-| Temperature, °F | 7 to 23 h | 1.560 | 2.902 | 1.726 | 1.732 | -0.168 [-0.179, -0.158] |
-| Temperature, °F | 1 to 3 days | 1.777 | 2.982 | 1.941 | 1.941 | -0.162 [-0.174, -0.150] |
-| Temperature, °F | 3 to 7 days | 2.460 | 3.328 | 2.666 | 2.664 | -0.198 [-0.214, -0.181] |
-| Temperature, °F | 7 to 11 days | 3.595 | 4.179 | 3.746 | 3.737 | -0.166 [-0.195, -0.140] |
-| Temperature, °F | 11 to 16 days | 4.477 | 4.845 | 4.584 | | none |
-| Wind speed, mph | 7 to 23 h | 1.651 | 2.239 | 1.715 | 1.721 | -0.071 [-0.078, -0.064] |
-| Wind speed, mph | 1 to 3 days | 1.750 | 2.312 | 1.809 | 1.812 | -0.063 [-0.070, -0.056] |
-| Wind speed, mph | 3 to 7 days | 2.045 | 2.545 | 2.109 | 2.106 | -0.061 [-0.068, -0.053] |
-| Wind speed, mph | 7 to 11 days | 2.342 | 2.852 | 2.383 | 2.384 | -0.043 [-0.050, -0.036] |
+| Temperature, °F | 7 to 23 h | 1.559 | 2.902 | 1.726 | 1.732 | -0.170 [-0.181, -0.159] |
+| Temperature, °F | 1 to 3 days | 1.776 | 2.982 | 1.941 | 1.941 | -0.163 [-0.175, -0.152] |
+| Temperature, °F | 3 to 7 days | 2.460 | 3.328 | 2.666 | 2.664 | -0.197 [-0.213, -0.182] |
+| Temperature, °F | 7 to 11 days | 3.595 | 4.179 | 3.747 | 3.738 | -0.167 [-0.195, -0.142] |
+| Temperature, °F | 11 to 16 days | 4.476 | 4.845 | 4.584 | | none |
+| Wind speed, mph | 7 to 23 h | 1.641 | 2.239 | 1.710 | 1.709 | -0.068 [-0.074, -0.063] |
+| Wind speed, mph | 1 to 3 days | 1.738 | 2.312 | 1.803 | 1.802 | -0.063 [-0.069, -0.058] |
+| Wind speed, mph | 3 to 7 days | 2.043 | 2.545 | 2.107 | 2.102 | -0.059 [-0.066, -0.052] |
+| Wind speed, mph | 7 to 11 days | 2.340 | 2.852 | 2.382 | 2.383 | -0.044 [-0.051, -0.037] |
 | Wind speed, mph | 11 to 16 days | 2.437 | 2.961 | 2.480 | | none |
-| Wind direction, degrees | 7 to 23 h | 20.42 | 26.19 | 21.68 | 22.71 | -2.286 [-2.364, -2.215] |
-| Wind direction, degrees | 1 to 3 days | 22.11 | 27.28 | 23.30 | 24.55 | -2.431 [-2.516, -2.347] |
-| Wind direction, degrees | 3 to 7 days | 27.82 | 31.60 | 28.69 | 30.16 | -2.333 [-2.418, -2.244] |
-| Wind direction, degrees | 7 to 11 days | 35.52 | 37.82 | 35.91 | 37.58 | -2.193 [-2.347, -2.021] |
-| Wind direction, degrees | 11 to 16 days | 38.77 | 40.18 | 38.99 | | none |
-| Chance of precipitation | 7 to 23 h | 0.138 | 0.277 | 0.142 | 0.156 | -0.018 [-0.020, -0.017] |
+| Wind direction, degrees | 7 to 23 h | 20.37 | 26.19 | 21.69 | 22.66 | -2.292 [-2.365, -2.213] |
+| Wind direction, degrees | 1 to 3 days | 22.08 | 27.28 | 23.30 | 24.51 | -2.432 [-2.522, -2.344] |
+| Wind direction, degrees | 3 to 7 days | 27.80 | 31.60 | 28.69 | 30.14 | -2.337 [-2.428, -2.244] |
+| Wind direction, degrees | 7 to 11 days | 35.52 | 37.82 | 35.90 | 37.54 | -2.165 [-2.325, -1.994] |
+| Wind direction, degrees | 11 to 16 days | 38.76 | 40.18 | 38.99 | | none |
+| Chance of precipitation | 7 to 23 h | 0.138 | 0.277 | 0.142 | 0.156 | -0.018 [-0.020, -0.016] |
 | Chance of precipitation | 1 to 3 days | 0.154 | 0.262 | 0.158 | 0.167 | -0.013 [-0.014, -0.012] |
 | Chance of precipitation | 3 to 7 days | 0.193 | 0.271 | 0.196 | 0.204 | -0.011 [-0.013, -0.010] |
 | Chance of precipitation | 7 to 11 days | 0.231 | 0.298 | 0.231 | 0.237 | -0.007 [-0.009, -0.005] |
 | Chance of precipitation | 11 to 16 days | 0.250 | 0.308 | 0.251 | | none |
 | Precipitation, 0.01 inch | 7 to 23 h | 0.614 | 0.832 | 0.625 | | none |
-| Precipitation, 0.01 inch | 1 to 3 days | 0.639 | 0.821 | 0.650 | | none |
+| Precipitation, 0.01 inch | 1 to 3 days | 0.640 | 0.821 | 0.650 | | none |
 | Precipitation, 0.01 inch | 3 to 7 days | 0.717 | 0.856 | 0.723 | | none |
 | Precipitation, 0.01 inch | 7 to 11 days | 0.791 | 0.906 | 0.794 | | none |
 | Precipitation, 0.01 inch | 11 to 16 days | 0.803 | 0.899 | 0.805 | | none |
@@ -83,20 +90,20 @@ stage 1 on the chance of precipitation can't be told from zero 7 to 11 days out.
 
 | Variable | Lead | Model | Raw GEFS | Stage 1 | Calibrated NBM | Model minus NBM |
 |---|---|---|---|---|---|---|
-| Temperature, °F | 7 to 23 h | 1.215 | 2.611 | 1.434 | 1.427 | -0.215 [-0.226, -0.203] |
-| Temperature, °F | 1 to 3 days | 1.534 | 2.730 | 1.722 | 1.714 | -0.182 [-0.194, -0.169] |
-| Temperature, °F | 3 to 7 days | 2.360 | 3.186 | 2.567 | 2.575 | -0.211 [-0.228, -0.195] |
-| Temperature, °F | 7 to 11 days | 3.638 | 4.184 | 3.778 | 3.795 | -0.175 [-0.204, -0.145] |
-| Temperature, °F | 11 to 16 days | 4.547 | 4.903 | 4.690 | | none |
-| Wind speed, mph | 7 to 23 h | 1.294 | 2.353 | 1.443 | 1.423 | -0.129 [-0.136, -0.122] |
-| Wind speed, mph | 1 to 3 days | 1.431 | 2.461 | 1.555 | 1.539 | -0.109 [-0.115, -0.102] |
-| Wind speed, mph | 3 to 7 days | 1.807 | 2.710 | 1.938 | 1.918 | -0.111 [-0.120, -0.102] |
-| Wind speed, mph | 7 to 11 days | 2.172 | 3.045 | 2.260 | 2.240 | -0.071 [-0.080, -0.062] |
+| Temperature, °F | 7 to 23 h | 1.215 | 2.611 | 1.434 | 1.427 | -0.214 [-0.227, -0.202] |
+| Temperature, °F | 1 to 3 days | 1.534 | 2.730 | 1.723 | 1.714 | -0.182 [-0.196, -0.169] |
+| Temperature, °F | 3 to 7 days | 2.362 | 3.186 | 2.567 | 2.575 | -0.209 [-0.225, -0.194] |
+| Temperature, °F | 7 to 11 days | 3.639 | 4.184 | 3.778 | 3.795 | -0.174 [-0.203, -0.143] |
+| Temperature, °F | 11 to 16 days | 4.545 | 4.903 | 4.690 | | none |
+| Wind speed, mph | 7 to 23 h | 1.273 | 2.353 | 1.437 | 1.410 | -0.137 [-0.142, -0.131] |
+| Wind speed, mph | 1 to 3 days | 1.415 | 2.461 | 1.552 | 1.531 | -0.116 [-0.121, -0.111] |
+| Wind speed, mph | 3 to 7 days | 1.801 | 2.710 | 1.936 | 1.914 | -0.114 [-0.121, -0.106] |
+| Wind speed, mph | 7 to 11 days | 2.169 | 3.045 | 2.259 | 2.239 | -0.073 [-0.081, -0.064] |
 | Wind speed, mph | 11 to 16 days | 2.280 | 3.165 | 2.365 | | none |
-| Wind direction, degrees | 7 to 23 h | 15.57 | 22.28 | 17.96 | 17.65 | -2.108 [-2.172, -2.044] |
-| Wind direction, degrees | 1 to 3 days | 18.20 | 23.99 | 20.56 | 20.87 | -2.707 [-2.779, -2.635] |
-| Wind direction, degrees | 3 to 7 days | 25.85 | 30.24 | 27.68 | 28.46 | -2.661 [-2.764, -2.558] |
-| Wind direction, degrees | 7 to 11 days | 35.82 | 38.70 | 36.77 | 37.49 | -1.817 [-2.026, -1.608] |
+| Wind direction, degrees | 7 to 23 h | 15.54 | 22.28 | 17.92 | 17.59 | -2.081 [-2.145, -2.018] |
+| Wind direction, degrees | 1 to 3 days | 18.17 | 23.99 | 20.54 | 20.80 | -2.676 [-2.745, -2.609] |
+| Wind direction, degrees | 3 to 7 days | 25.83 | 30.24 | 27.67 | 28.45 | -2.671 [-2.776, -2.563] |
+| Wind direction, degrees | 7 to 11 days | 35.82 | 38.70 | 36.77 | 37.47 | -1.803 [-2.004, -1.607] |
 | Wind direction, degrees | 11 to 16 days | 39.42 | 41.65 | 39.93 | | none |
 | Chance of precipitation | 7 to 23 h | 0.137 | 0.294 | 0.144 | 0.156 | -0.019 [-0.020, -0.017] |
 | Chance of precipitation | 1 to 3 days | 0.155 | 0.279 | 0.161 | 0.170 | -0.014 [-0.016, -0.013] |
@@ -104,8 +111,8 @@ stage 1 on the chance of precipitation can't be told from zero 7 to 11 days out.
 | Chance of precipitation | 7 to 11 days | 0.233 | 0.315 | 0.235 | 0.239 | -0.006 [-0.008, -0.005] |
 | Chance of precipitation | 11 to 16 days | 0.249 | 0.320 | 0.249 | | none |
 | Precipitation, 0.01 inch | 7 to 23 h | 0.713 | 0.976 | 0.731 | | none |
-| Precipitation, 0.01 inch | 1 to 3 days | 0.759 | 0.978 | 0.773 | | none |
-| Precipitation, 0.01 inch | 3 to 7 days | 0.850 | 1.012 | 0.856 | | none |
+| Precipitation, 0.01 inch | 1 to 3 days | 0.758 | 0.978 | 0.773 | | none |
+| Precipitation, 0.01 inch | 3 to 7 days | 0.849 | 1.012 | 0.856 | | none |
 | Precipitation, 0.01 inch | 7 to 11 days | 0.910 | 1.049 | 0.913 | | none |
 | Precipitation, 0.01 inch | 11 to 16 days | 0.928 | 1.042 | 0.929 | | none |
 
@@ -116,10 +123,10 @@ harder test than the ones before it. The table has the model's score minus the b
 
 | Variable | 7 to 23 h | 1 to 3 days | 3 to 7 days | 7 to 11 days |
 |---|---|---|---|---|
-| Temperature, °F | +0.119 [+0.105, +0.134] | +0.075 [+0.061, +0.090] | -0.090 [-0.106, -0.074] | -0.100 [-0.129, -0.072] |
-| Wind speed, mph | +0.167 [+0.155, +0.178] | +0.160 [+0.149, +0.171] | +0.097 [+0.088, +0.107] | +0.071 [+0.063, +0.080] |
-| Wind direction, degrees | -0.180 [-0.281, -0.083] | -1.341 [-1.433, -1.254] | -2.113 [-2.212, -2.019] | -2.039 [-2.205, -1.856] |
-| Chance of precipitation | -0.017 [-0.019, -0.016] | -0.012 [-0.014, -0.011] | -0.011 [-0.012, -0.009] | -0.007 [-0.009, -0.005] |
+| Temperature, °F | +0.118 [+0.104, +0.132] | +0.074 [+0.059, +0.090] | -0.089 [-0.105, -0.074] | -0.101 [-0.130, -0.070] |
+| Wind speed, mph | +0.169 [+0.159, +0.178] | +0.158 [+0.149, +0.167] | +0.097 [+0.089, +0.106] | +0.069 [+0.060, +0.078] |
+| Wind direction, degrees | -0.189 [-0.292, -0.089] | -1.332 [-1.417, -1.246] | -2.116 [-2.211, -2.021] | -2.017 [-2.177, -1.838] |
+| Chance of precipitation | -0.017 [-0.019, -0.016] | -0.012 [-0.014, -0.011] | -0.011 [-0.012, -0.009] | -0.007 [-0.008, -0.005] |
 
 The bulletin is better on wind speed at every lead time, and on temperature in the first three days. The model is better
 on direction, precipitation, and temperature past three days. At a station the model trained on, it beats the bulletin
@@ -132,34 +139,33 @@ percent.
 
 | Variable | Stations | 7 to 23 h | 1 to 3 days | 3 to 7 days | 7 to 11 days | 11 to 16 days |
 |---|---|---|---|---|---|---|
-| Temperature | All | 79.5 | 79.8 | 79.2 | 78.9 | 78.0 |
-| Temperature | Trained on | 79.3 | 79.7 | 79.3 | 79.0 | 78.1 |
-| Temperature | Left out | 80.1 | 80.1 | 79.1 | 78.4 | 77.7 |
-| Wind speed | All | 79.4 | 79.6 | 78.6 | 79.0 | 79.4 |
-| Wind speed | Trained on | 79.6 | 80.0 | 79.0 | 79.5 | 79.8 |
-| Wind speed | Left out | 78.7 | 78.4 | 77.1 | 77.2 | 77.6 |
-| Wind direction | All | 79.7 | 80.3 | 80.2 | 80.0 | 80.4 |
-| Wind direction | Trained on | 79.7 | 80.3 | 80.1 | 79.8 | 80.1 |
-| Wind direction | Left out | 79.8 | 80.2 | 80.5 | 80.5 | 81.4 |
+| Temperature | All | 79.4 | 79.7 | 79.1 | 78.8 | 78.0 |
+| Temperature | Trained on | 79.2 | 79.6 | 79.2 | 78.9 | 78.1 |
+| Temperature | Left out | 80.1 | 80.0 | 78.9 | 78.3 | 77.6 |
+| Wind speed | All | 80.0 | 80.1 | 78.8 | 78.9 | 79.4 |
+| Wind speed | Trained on | 80.2 | 80.4 | 79.2 | 79.3 | 79.9 |
+| Wind speed | Left out | 79.0 | 78.9 | 77.3 | 77.2 | 77.5 |
+| Wind direction | All | 79.7 | 80.3 | 80.3 | 80.0 | 80.4 |
+| Wind direction | Trained on | 79.8 | 80.3 | 80.2 | 79.8 | 80.1 |
+| Wind direction | Left out | 79.7 | 80.2 | 80.7 | 80.6 | 81.5 |
 | Precipitation | All | 80.1 | 80.3 | 80.0 | 80.2 | 80.3 |
 | Precipitation | Trained on | 80.1 | 80.3 | 80.0 | 80.2 | 80.3 |
-| Precipitation | Left out | 80.1 | 80.4 | 80.3 | 80.4 | 80.1 |
+| Precipitation | Left out | 80.1 | 80.4 | 80.2 | 80.4 | 80.1 |
 
-At stations left out, wind sits near the low end of that range from 3 to 11 days out.
+At stations left out, wind sits near the low end of that range past three days.
 
 ## What each stage adds
 
 | Variable | Stage 2 minus 1 | Stage 3 minus 2 | Stage 4 minus 3 |
 |---|---|---|---|
-| Temperature, °F | -0.0534 [-0.0581, -0.0480] | -0.1213 [-0.1322, -0.1098] | -0.0004 [-0.0045, +0.0040] |
-| Wind speed, mph | -0.0640 [-0.0669, -0.0609] | -0.0414 [-0.0442, -0.0388] | +0.0027 [+0.0015, +0.0039] |
-| Wind direction, degrees | -0.7070 [-0.7375, -0.6754] | -0.6943 [-0.7182, -0.6704] | -0.0357 [-0.0420, -0.0299] |
-| Chance of precipitation | -0.0011 [-0.0013, -0.0010] | -0.0024 [-0.0026, -0.0022] | none |
-| Precipitation, 0.01 inch | none | -0.0082 [-0.0090, -0.0073] from 1 | none |
+| Temperature, °F | -0.0533 [-0.0584, -0.0482] | -0.1213 [-0.1326, -0.1101] | -0.0005 [-0.0045, +0.0040] |
+| Wind speed, mph | -0.0642 [-0.0672, -0.0610] | -0.0415 [-0.0440, -0.0388] | -0.0028 [-0.0039, -0.0017] |
+| Wind direction, degrees | -0.7090 [-0.7410, -0.6785] | -0.6981 [-0.7216, -0.6749] | -0.0384 [-0.0443, -0.0322] |
+| Chance of precipitation | -0.0011 [-0.0013, -0.0010] | -0.0025 [-0.0027, -0.0022] | none |
+| Precipitation, 0.01 inch | none | -0.0084 [-0.0092, -0.0075] from 1 | none |
 
-The stages were chosen on the development years, and I keep that choice. On the final years, stage 4 gained nothing for
-temperature and cost wind 0.003 mph, against a gain of 0.008 mph on the development years. Neither difference is large
-enough to notice in a forecast.
+The stages were chosen on the development years, and I keep that choice. On the final years, stage 4 gained nothing that I
+can measure for temperature, and 0.003 mph for wind. Neither is large enough to notice in a forecast.
 
 ## Places away from airports
 
@@ -169,20 +175,90 @@ interval, in percent.
 
 | Variable | Stations | Number | Without | With | Difference | Inside |
 |---|---|---|---|---|---|---|
-| Temperature, °F | Airports | 463 | 1.67 | 1.65 | -0.027 [-0.030, -0.023] | 85.3 |
-| Temperature, °F | Mounted to a standard | 807 | 2.24 | 2.15 | -0.095 [-0.108, -0.082] | 78.6 |
-| Temperature, °F | City air monitors | 188 | 1.91 | 1.83 | -0.079 [-0.090, -0.069] | 83.5 |
-| Temperature, °F | Other networks | 2,945 | 2.06 | 1.95 | -0.111 [-0.118, -0.104] | 81.8 |
-| Wind speed, mph | Airports | 462 | 1.70 | 1.70 | 0.006 [0.002, 0.010] | 83.7 |
-| Wind speed, mph | Mounted to a standard | 791 | 2.16 | 1.91 | -0.255 [-0.271, -0.240] | 76.8 |
-| Wind speed, mph | City air monitors | 158 | 1.85 | 1.57 | -0.278 [-0.300, -0.259] | 80.2 |
-| Wind direction, degrees | Airports | 462 | 21.28 | 21.32 | 0.042 [0.032, 0.053] | 83.9 |
-| Wind direction, degrees | Mounted to a standard | 791 | 31.34 | 30.75 | -0.596 [-0.625, -0.566] | 77.8 |
-| Wind direction, degrees | City air monitors | 158 | 27.80 | 27.65 | -0.142 [-0.172, -0.114] | 79.3 |
+| Temperature, °F | Airports | 463 | 1.67 | 1.65 | -0.026 [-0.029, -0.023] | 85.3 |
+| Temperature, °F | Mounted to a standard | 807 | 2.25 | 2.14 | -0.104 [-0.117, -0.090] | 78.6 |
+| Temperature, °F | City air monitors | 188 | 1.91 | 1.82 | -0.082 [-0.094, -0.072] | 83.6 |
+| Temperature, °F | Other networks | 2,945 | 2.06 | 1.95 | -0.113 [-0.120, -0.106] | 81.9 |
+| Wind speed, mph | Airports | 462 | 1.69 | 1.69 | 0.001 [-0.003, 0.005] | 83.4 |
+| Wind speed, mph | Mounted to a standard | 791 | 2.12 | 1.90 | -0.226 [-0.239, -0.213] | 76.8 |
+| Wind speed, mph | City air monitors | 158 | 1.79 | 1.54 | -0.251 [-0.270, -0.234] | 80.6 |
+| Wind direction, degrees | Airports | 462 | 21.23 | 21.28 | 0.043 [0.032, 0.055] | 83.8 |
+| Wind direction, degrees | Mounted to a standard | 791 | 31.27 | 30.71 | -0.567 [-0.597, -0.536] | 77.8 |
+| Wind direction, degrees | City air monitors | 158 | 27.78 | 27.63 | -0.148 [-0.178, -0.118] | 79.2 |
 
 A test in which a network's average difference is given to both forecasts asks more of the layer. It passes that one
-too, by 0.02 to 0.05 mph and 0.04 to 0.09 °F at each kind of place away from airports. At airports, the layer makes wind
-worse by 0.006 mph.
+too, by 0.02 to 0.05 mph and 0.04 to 0.09 °F at each kind of place away from airports. At airports, the layer changes
+wind speed by no amount I can measure, and makes direction worse by 0.04 degrees.
+
+## What HRRR adds in the first two days
+
+HRRR joins for windows that start up to 45 hours after the GEFS run. This table compares the finished forecast without it
+and with it, by hours after the start of that run. Stations away from airports were all left out of training.
+
+| Variable | Stations | Without, 7 to 23 h | With | Difference | Without, 24 to 45 h | With | Difference |
+|---|---|---|---|---|---|---|---|
+| Temperature, °F | Airports left out | 1.587 | 1.445 | -0.141 [-0.149, -0.134] | 1.739 | 1.645 | -0.094 [-0.103, -0.085] |
+| Temperature, °F | Airports trained on | 1.215 | 1.154 | -0.062 [-0.068, -0.056] | 1.423 | 1.373 | -0.050 [-0.056, -0.045] |
+| Temperature, °F | Mounted to a standard | 2.080 | 1.850 | -0.230 [-0.251, -0.210] | 2.121 | 1.934 | -0.187 [-0.204, -0.171] |
+| Temperature, °F | City air monitors | 1.846 | 1.672 | -0.173 [-0.201, -0.148] | 1.951 | 1.807 | -0.144 [-0.163, -0.123] |
+| Temperature, °F | Other networks | 1.848 | 1.679 | -0.169 [-0.184, -0.155] | 1.904 | 1.780 | -0.124 [-0.134, -0.114] |
+| Wind speed, mph | Airports left out | 1.661 | 1.543 | -0.118 [-0.125, -0.111] | 1.725 | 1.654 | -0.071 [-0.078, -0.063] |
+| Wind speed, mph | Airports trained on | 1.273 | 1.206 | -0.068 [-0.072, -0.064] | 1.357 | 1.320 | -0.037 [-0.040, -0.033] |
+| Wind speed, mph | Mounted to a standard | 1.905 | 1.715 | -0.191 [-0.199, -0.182] | 1.964 | 1.805 | -0.159 [-0.170, -0.150] |
+| Wind speed, mph | City air monitors | 1.669 | 1.427 | -0.242 [-0.260, -0.224] | 1.700 | 1.503 | -0.198 [-0.215, -0.181] |
+| Wind direction, degrees | Airports left out | 20.39 | 19.16 | -1.22 [-1.30, -1.15] | 21.40 | 20.82 | -0.59 [-0.67, -0.50] |
+| Wind direction, degrees | Airports trained on | 15.54 | 15.23 | -0.32 [-0.35, -0.28] | 17.21 | 17.17 | -0.04 [-0.08, +0.01] |
+| Wind direction, degrees | Mounted to a standard | 30.39 | 28.71 | -1.68 [-1.82, -1.55] | 30.35 | 29.39 | -0.96 [-1.05, -0.87] |
+| Wind direction, degrees | City air monitors | 31.98 | 30.51 | -1.47 [-1.74, -1.23] | 32.14 | 31.29 | -0.85 [-1.03, -0.66] |
+| Chance of precipitation | Airports left out | 0.136 | 0.129 | -0.007 [-0.008, -0.006] | 0.139 | 0.136 | -0.003 [-0.005, -0.002] |
+| Chance of precipitation | Airports trained on | 0.137 | 0.130 | -0.007 [-0.007, -0.006] | 0.149 | 0.145 | -0.004 [-0.004, -0.003] |
+| Precipitation, 0.01 inch | Airports left out | 0.557 | 0.535 | -0.022 [-0.027, -0.017] | 0.527 | 0.518 | -0.009 [-0.014, -0.005] |
+| Precipitation, 0.01 inch | Airports trained on | 0.713 | 0.683 | -0.030 [-0.035, -0.025] | 0.759 | 0.745 | -0.013 [-0.017, -0.010] |
+
+HRRR improves every row, and one gain can't be told from zero: direction on the second day at airports the model trained
+on. The gains are about the size of those on the development years.
+
+The next table has the percentage of outcomes inside the central 80 percent interval.
+
+| Variable | Stations | Without, 7 to 23 h | With | Without, 24 to 45 h | With |
+|---|---|---|---|---|---|
+| Temperature | Airports left out | 79.5 | 76.2 | 79.4 | 76.1 |
+| Temperature | Airports trained on | 79.2 | 78.9 | 79.5 | 79.1 |
+| Temperature | Mounted to a standard | 76.0 | 75.3 | 76.6 | 76.0 |
+| Temperature | City air monitors | 80.4 | 79.3 | 80.4 | 79.4 |
+| Temperature | Other networks | 80.5 | 78.9 | 80.9 | 79.1 |
+| Wind speed | Airports left out | 79.4 | 80.1 | 78.9 | 80.0 |
+| Wind speed | Airports trained on | 80.3 | 79.6 | 80.3 | 79.9 |
+| Wind speed | Mounted to a standard | 80.8 | 78.4 | 80.3 | 78.9 |
+| Wind speed | City air monitors | 79.3 | 78.0 | 80.4 | 79.0 |
+| Wind direction | Airports left out | 79.2 | 78.3 | 80.1 | 78.4 |
+| Wind direction | Airports trained on | 79.8 | 79.2 | 80.2 | 79.0 |
+| Wind direction | Mounted to a standard | 73.9 | 78.1 | 77.3 | 77.9 |
+| Wind direction | City air monitors | 74.2 | 79.3 | 76.6 | 78.5 |
+
+With HRRR, the temperature intervals hold 75 to 76 percent at airports left out and at stations mounted to a standard,
+where I aimed for at least 77. The airports held 79 to 80 percent without it, and the mounted stations 76 to 77.
+
+## The two readings
+
+The first reading used the model as it stood before the three changes. The [choices](choices.md) describe them. This table
+compares the two on the same forecasts, at all lead times and without HRRR, which the first model did not have.
+
+| Variable | Stations | First reading | Second reading | Difference |
+|---|---|---|---|---|
+| Temperature, °F | Left out | 2.774 | 2.773 | -0.001 [-0.002, +0.000] |
+| Temperature, °F | Trained on | 2.659 | 2.659 | +0.000 [-0.001, +0.002] |
+| Wind speed, mph | Left out | 2.045 | 2.040 | -0.005 [-0.007, -0.003] |
+| Wind speed, mph | Trained on | 1.797 | 1.788 | -0.009 [-0.011, -0.008] |
+| Wind direction, degrees | Left out | 28.93 | 28.90 | -0.02 [-0.03, -0.02] |
+| Wind direction, degrees | Trained on | 26.97 | 26.95 | -0.02 [-0.02, -0.01] |
+| Chance of precipitation | Left out | 0.193 | 0.193 | -0.000 [-0.000, +0.000] |
+| Chance of precipitation | Trained on | 0.194 | 0.194 | -0.000 [-0.000, -0.000] |
+| Precipitation, 0.01 inch | Left out | 0.713 | 0.713 | +0.000 [-0.000, +0.000] |
+| Precipitation, 0.01 inch | Trained on | 0.832 | 0.832 | -0.000 [-0.000, -0.000] |
+
+The changes gained a little on wind, and nothing on temperature. On the development years they had gained 0.02 °F, most of
+it in the first of those years, when the model had the least to learn from.
 
 ## Forecasts from past dates
 
@@ -295,5 +371,7 @@ Three things make these errors look different from what your place will have:
   either final year.
 - Stations report mostly from airports, cities, and roads. High mountains and open water have few, so the errors there
   are the least certain.
-- The final years are two. The gain over NBM was larger in them than in the development years (0.17 against 0.10 °F at
+- These years were read twice. No number from the first reading entered into a choice, but only the first reading was made
+  by someone who had never seen a score from them. The two agree to within 0.01 °F and 0.01 mph.
+- The final years are two. The gain over NBM was larger in them than in the development years (0.17 against 0.13 °F at
   stations left out), and I don't know which is the better guide to the next year.

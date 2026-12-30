@@ -10,19 +10,25 @@ states, and features of those places if you have them. You get a model that does
 The data is open, you need no account or key, and commercial use is free. Most of it comes from the National Oceanic and
 Atmospheric Administration (NOAA).
 
-I tested the model once on two years it had never seen, July 2024 to June 2026, at stations left out of its training.
-These are its scores 1 to 3 days ahead, where lower is better. They read like an average miss in the units shown.
+I tested the model on two years after the ones it learned from, July 2024 to June 2026, at airports left out of its
+training. These are its scores 1 to 3 days ahead, where lower is better. They read like an average miss in the units
+shown.
 
 | Variable | This model | Raw global model | Calibrated NBM |
 |---|---|---|---|
 | Temperature, °F | 1.78 | 2.98 | 1.94 |
-| Wind speed, mph | 1.75 | 2.31 | 1.81 |
-| Wind direction, degrees | 22.1 | 27.3 | 24.6 |
+| Wind speed, mph | 1.74 | 2.31 | 1.80 |
+| Wind direction, degrees | 22.1 | 27.3 | 24.5 |
 | Precipitation, 0.01 inch | 0.64 | 0.82 | no amount |
 
 The global model is NOAA's ensemble forecast (GEFS), and NBM is NOAA's National Blend of Models, carried to the place
 from the stations around it. Where NBM issues a bulletin for the very station you care about, that bulletin is better on
-wind, by 0.16 mph at this range. The [results](docs/results.md) have every lead time, with intervals.
+wind, by 0.16 mph at this range.
+
+In about the first two days, NOAA's 3 km model (HRRR) improves on that. From 7 to 23 hours after the global model's run
+starts, it takes the temperature score from 1.59 to 1.45 °F, the wind's from 1.66 to 1.54 mph, and the direction's from
+20.4 to 19.2 degrees. The [results](docs/results.md) have every lead time, with intervals. I read those two years twice,
+and the results say what changed in between.
 
 ## Install
 
