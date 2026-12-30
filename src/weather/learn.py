@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 import lightgbm as lgb
 import numpy as np
 import polars as pl
+from scipy.optimize import minimize_scalar
 
 from . import cases, climate, dist, parent, terrain
 from .cases import BANDS
@@ -225,7 +226,7 @@ class Offsets:
             for j in range(OFFSET):
                 gram[:, i, j] = np.bincount(batch.point, weight * x[:, i] * x[:, j], n)
         rows = np.bincount(batch.point, minlength=n)
-        kept = np.flatnonzero(rows > 300)
+        kept = np.flatnonzero(rows > 60)
         solid = gram[kept] + np.eye(OFFSET) * (gram[kept, 0, 0][:, None, None] * 1e-3)
         value = np.linalg.solve(solid, lean[kept][..., None])[..., 0]
         full = np.zeros((n, OFFSET))
@@ -282,6 +283,20 @@ class Messenger:
             block = np.where(np.isfinite(block), block, np.nanmean(block, axis=0))
             held[name] = Kriging.fit(sites, block, order=0, most=700)
         return cls(held, stations)
+
+    def reach(self, to: Sites, names: tuple[str, ...], most: int) -> np.ndarray:
+        """The stations, in the training table, whose readings bear on any point in ``to``: the ``most`` with the
+        largest weights for each point."""
+        out = set()
+        for name in names:
+            weights, _ = self.kriging[name].weights(to)
+            out |= set(np.argsort(-np.abs(weights), axis=1)[:, :most].ravel().tolist())
+        return self.stations[np.array(sorted(out))]
+
+    def only(self, stations: np.ndarray) -> Messenger:
+        """The same kernels over some of the stations. A live forecast reads the stations nearby and no others."""
+        keep = np.flatnonzero(np.isin(self.stations, stations))
+        return Messenger({k: v.only(keep) for k, v in self.kriging.items()}, self.stations[keep])
 
     def carry(self, state: np.ndarray, to: Sites, index: np.ndarray) -> State:
         """``state`` is ``(runs, stations, STATE)`` over the training table."""
@@ -372,6 +387,8 @@ class Fitted:
     offsets: dict[str, Offsets]
     trees: lgb.Booster | None = None
     scale_trees: lgb.Booster | None = None
+    #: The share of the trees' correction to the location that is kept in each lead band.
+    kept: np.ndarray = field(default_factory=lambda: np.ones(len(BANDS)))
     #: ``(bands, LEVELS)``: the probability, under the stage's own distribution, at which each level is reached.
     shape: dict[str, np.ndarray] = field(default_factory=dict)
 
@@ -581,7 +598,9 @@ def fit_trees(fitted: Fitted, batch: Batch, late: np.ndarray, network: Network, 
     trial = grow(early, None, config.most_trees, held)
     count = max(trial.best_iteration, 1)
     moved = trial.predict(x[held], num_iteration=count, raw_score=True)
-    log(f"{variable}: {count} trees")
+    fitted.kept = keep(variable, y[held], where[held], scale[held], moved, batch.frame["lead"][held])
+    share = fitted.kept[band(batch.frame["lead"])]
+    log(f"{variable}: {count} trees, kept by lead {np.round(fitted.kept, 2).tolist()}")
     fitted.trees = grow(np.arange(len(rows)), None, count)
     if variable == "wet":
         return
@@ -593,7 +612,7 @@ def fit_trees(fitted: Fitted, batch: Batch, late: np.ndarray, network: Network, 
     for one in (True, False):
         half = grow(early[side == one], None, count)
         away[early[side != one]] = half.predict(x[early[side != one]])
-    where = where + scale * away
+    where = where + scale * away * share
     if variable == "wind":
         where = np.maximum(where, -scale)
     zero = np.zeros(len(rows))
@@ -612,6 +631,30 @@ def fit_trees(fitted: Fitted, batch: Batch, late: np.ndarray, network: Network, 
     fitted.shape["trees"] = shape(variable, y[held], where[held], wide, batch.frame["lead"][held])
     fitted.shape["place"] = shape(variable, y[held], second["location"][held], second["scale"][held],
                                   batch.frame["lead"][held])
+
+
+def keep(variable: str, y: np.ndarray, where: np.ndarray, scale: np.ndarray, moved: np.ndarray, lead: np.ndarray,
+         ) -> np.ndarray:
+    """How much of ``moved``, the trees' correction, to keep in each lead band: the share from 0 to 1 that scores best
+    on cases the trees never saw.
+
+    The trees stop at one count for all leads. Past a week there is little left to learn, and there the count that is
+    right for tomorrow adds noise.
+    """
+    b, out = band(lead), np.ones(len(BANDS))
+    for k in range(len(BANDS)):
+        some = np.flatnonzero(b == k)
+        if len(some) <= 5000:
+            continue
+
+        def miss(share: float, some=some) -> float:
+            if variable == "wet":
+                return float(dist.log_loss(y[some], 1 / (1 + np.exp(-where[some] - share * moved[some]))).mean())
+            at = where[some] + share * scale[some] * moved[some]
+            return float(dist.CRPS[variable](y[some], at, scale[some])[0].mean())
+
+        out[k] = minimize_scalar(miss, bounds=(0.0, 1.0), method="bounded", options={"xatol": 0.01}).x
+    return out
 
 
 def shape(variable: str, y: np.ndarray, where: np.ndarray, scale: np.ndarray, lead: np.ndarray) -> np.ndarray:
@@ -640,7 +683,7 @@ def grown(fitted: Fitted, batch: Batch, network: Network) -> dict[str, np.ndarra
         cut = slice(at, at + 500_000)
         x = features(batch[cut], network, fitted.variable, second["offset"][cut], second["offset_sd"][cut],
                      second["location"][cut], second["scale"][cut])
-        moved = fitted.trees.predict(x, raw_score=True)
+        moved = fitted.trees.predict(x, raw_score=True) * fitted.kept[band(batch.frame["lead"][cut])]
         if fitted.variable == "wet":
             where[cut] += moved
             continue
@@ -660,6 +703,13 @@ class Pooled:
     messenger: Messenger
     fitted: dict[str, Fitted]
     version: str
+    bulletins: cases.Bulletins | None = None
+    #: The last stage that earned its place, by variable: ``stage_1`` to ``stage_4``.
+    stage: dict[str, str] = field(default_factory=dict)
+    #: What sets a place apart from the airports around it (``local.Local``), by variable.
+    local: dict = field(default_factory=dict)
+    #: The lead bands where NBM on its own did better, by variable.
+    nbm_bands: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
     def network(self, ground: Ground, index: np.ndarray, state: np.ndarray) -> Network:
         """What the stations know, carried to new points. ``state`` is ``(runs, stations, STATE)`` over ``table``."""
@@ -694,3 +744,31 @@ def train(table: pl.DataFrame, stations: np.ndarray, past: Batch | None, recent:
         fit_trees(fitted[variable], recent, late, network, config, log)
         log(f"{variable}: trees fitted")
     return Pooled(table, fitted_climate, messenger, fitted, VERSION), network
+
+
+def answer(pooled: Pooled, variable: str, batch: Batch, network: Network) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The forecast to give a caller: location, scale, and ``(cases, LEVELS)`` probabilities for its shape."""
+    fitted, stage = pooled.fitted[variable], pooled.stage.get(variable, "stage_4")
+    reach, b = has_nbm(batch, variable), band(batch.frame["lead"])
+    where, scale = np.empty(len(batch)), np.empty(len(batch))
+    levels = np.tile(dist.LEVELS, (len(batch), 1))
+    if stage == "stage_1":
+        for which, rows in (("blend", np.flatnonzero(reach)), ("gefs", np.flatnonzero(~reach))):
+            if len(rows):
+                read = terms(batch[rows], network.normals, network.ground, variable, which)
+                where[rows], scale[rows] = getattr(fitted, which).predict(read)
+    else:
+        made = grown(fitted, batch, network) if stage != "stage_2" else None
+        if made is None:
+            second = place(fitted, batch, network)
+            where, scale = second["location"].astype(float), second["scale"].astype(float)
+        else:
+            where, scale = made["location"].astype(float), made["scale"].astype(float)
+        if stage == "stage_4" and variable != "wet":
+            levels = fitted.shape["trees"][b]
+    rows = np.flatnonzero(np.isin(b, pooled.nbm_bands.get(variable, ())) & reach)
+    if len(rows):
+        read = terms(batch[rows], network.normals, network.ground, variable, "nbm")
+        where[rows], scale[rows] = fitted.nbm.predict(read)
+        levels[rows] = dist.LEVELS
+    return where, scale, levels

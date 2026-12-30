@@ -15,10 +15,8 @@ dependencies = [
     "rasterio>=1.4",
     "scipy>=1.14",
     "urllib3>=2.2",
+    "zstandard>=0.23",
 ]
-
-[project.optional-dependencies]
-history = ["zstandard>=0.23", "numcodecs>=0.15"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.9", "modal>=1.0"]

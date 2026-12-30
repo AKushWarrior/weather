@@ -79,14 +79,28 @@ def quantile_crps(y: np.ndarray, quantiles: np.ndarray) -> np.ndarray:
     return 2 * (inner + loss[..., 0] * LEVELS[0] / 2 + loss[..., -1] * (1 - LEVELS[-1]) / 2)
 
 
-def at_levels(quantiles: np.ndarray, wanted: tuple[float, ...]) -> list[np.ndarray]:
-    """The quantiles at other levels, by a straight line between the levels held."""
+#: ``LEVELS`` as normal scores, which are evenly spaced.
+SCORES = np.linspace(-3.2, 3.2, 65)
+
+
+def at_levels(quantiles: np.ndarray, wanted) -> list[np.ndarray]:
+    """The quantiles at other levels, by a straight line in the normal score. Past the ends, the last line goes on."""
     out = []
-    for level in wanted:
-        place = np.interp(level, LEVELS, np.arange(len(LEVELS)))
-        low = min(int(place), len(LEVELS) - 2)
+    for level in np.atleast_1d(wanted):
+        place = (ndtri(level) - SCORES[0]) / (SCORES[1] - SCORES[0])
+        low = int(np.clip(np.floor(place), 0, len(SCORES) - 2))
         out.append(quantiles[..., low] + (place - low) * (quantiles[..., low + 1] - quantiles[..., low]))
     return out
+
+
+def level_of(quantiles: np.ndarray, value: np.ndarray) -> np.ndarray:
+    """The probability of at most ``value``: the inverse of ``at_levels``."""
+    value = np.broadcast_to(value, quantiles.shape[:-1])
+    low = np.clip((quantiles <= value[..., None]).sum(-1) - 1, 0, len(SCORES) - 2)
+    left = np.take_along_axis(quantiles, low[..., None], -1)[..., 0]
+    right = np.take_along_axis(quantiles, low[..., None] + 1, -1)[..., 0]
+    place = low + (value - left) / np.maximum(right - left, 1e-9)
+    return ndtr(SCORES[0] + place * (SCORES[1] - SCORES[0]))
 
 
 def mean_of(quantiles: np.ndarray) -> np.ndarray:

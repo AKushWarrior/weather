@@ -15,7 +15,9 @@ app = modal.App("weather-extract")
 volume = modal.Volume.from_name("weather-store", create_if_missing=True)
 image = (
     modal.Image.debian_slim(python_version="3.13")
-    .pip_install("eccodes>=2.40", "eccodeslib>=2.40", "numpy>=2", "polars>=1.30", "rasterio>=1.4", "scipy", "urllib3>=2.2")
+    .apt_install("libgomp1")
+    .pip_install("eccodes>=2.40", "eccodeslib>=2.40", "lightgbm>=4.5", "numpy>=2", "polars>=1.30", "rasterio>=1.4",
+                 "scipy", "urllib3>=2.2", "zstandard")
     .add_local_python_source("weather")
 )
 ROOT = "/store"
@@ -62,6 +64,141 @@ def observed(year: int):
     from weather import store
 
     return _timed(store.write_observations, year)
+
+
+# One NOAA web server holds the MADIS archive, so few connections are opened to it.
+@app.function(image=image, volumes=MOUNT, cpu=1, memory=4096, timeout=3600, retries=2, max_containers=8)
+def local_readings(hours: list):
+    from weather import net, store
+
+    out = []
+    for hour in hours:
+        try:
+            out.append(_timed(store.write_mesonet, hour))
+        except net.NotFound as lacking:
+            out.append({"piece": hour, "done": str(lacking), "wall": 0.0, "cpu": 0.0})
+    return out
+
+
+@app.function(image=image, volumes=MOUNT, cpu=2, memory=6144, timeout=3600, retries=2, max_containers=60, region="us-east")
+def atlas_part(season: int, part: int, hours: list):
+    from weather import store
+
+    return _timed(store.write_atlas, season, part, hours)
+
+
+@app.local_entrypoint()
+def local(only: str = "", limit: int = 0):
+    """Readings from MADIS and sums for the atlas. ``--only`` takes ``mesonet`` or ``atlas``."""
+    import time
+
+    from weather import store
+
+    start, hours, calls = time.time(), store.local_hours(), []
+    if only in ("", "mesonet"):
+        parts = [hours[i : i + 10] for i in range(0, len(hours), 10)][: limit or None]
+        calls.append(("mesonet", local_readings.map(parts, return_exceptions=True, order_outputs=False)))
+    if only in ("", "atlas"):
+        seasons = {}
+        for h in hours:
+            seasons.setdefault(h.year if h.month >= 7 else h.year - 1, []).append(h)
+        asks = [(s, k, of[i : i + 32]) for s, of in seasons.items() for k, i in enumerate(range(0, len(of), 32))]
+        calls.append(("atlas", atlas_part.starmap(asks[: limit or None], return_exceptions=True, order_outputs=False)))
+    for kind, results in calls:
+        done, failed = [], 0
+        for r in results:
+            if isinstance(r, Exception):
+                failed += 1
+                print(f"{kind} failed: {str(r)[:300]}", flush=True)
+                continue
+            done += r if isinstance(r, list) else [r]
+        written = [d for d in done if d["done"] == "written"]
+        odd = [d for d in done if d["done"] not in ("written", "kept")]
+        n = max(len(written), 1)
+        print(f"{kind}: {len(written)} written, {failed} failed, {len(odd)} absent, {sum(d['wall'] for d in written) / n:.0f} s and "
+              f"{sum(d['cpu'] for d in written) / n:.0f} processor s each, {time.time() - start:.0f} s in all", flush=True)
+        for d in odd[:5]:
+            print("  ", d["piece"], d["done"][:160], flush=True)
+
+
+@app.function(image=image, volumes=MOUNT, cpu=2, memory=4096, timeout=3600, retries=1, max_containers=4)
+def ground(latitude: list, longitude: list):
+    import numpy as np
+
+    from weather import terrain
+
+    return terrain.describe_many(np.array(latitude), np.array(longitude), parallel=8)
+
+
+@app.function(image=image, volumes=MOUNT, cpu=4, memory=32768, timeout=3600)
+def settle_places(step: str, table=None, described=None):
+    from pathlib import Path
+
+    import polars as pl
+
+    from weather import store, terrain
+
+    volume.reload()
+    if step == "atlas":
+        done = store.merge_atlas(ROOT)
+    elif step == "pick":
+        return store.pick_places(ROOT)
+    elif step == "places":
+        done = store.write_places(ROOT, table, described)
+    else:
+        path = Path(ROOT) / "stations.parquet"
+        held = pl.read_parquet(path).with_columns(
+            **{f"ground_{f}": pl.Series(described[:, i]) for i, f in enumerate(terrain.FIELDS)})
+        held.write_parquet(path.with_suffix(".part"))
+        path.with_suffix(".part").replace(path)
+        done = held
+    volume.commit()
+    return done
+
+
+def _described(table):
+    """The ground at every row, in blocks that a failed request does not throw away together."""
+    import numpy as np
+
+    n = 150
+    asks = [(table["latitude"][i : i + n].to_list(), table["longitude"][i : i + n].to_list()) for i in range(0, table.height, n)]
+    return np.concatenate(list(ground.starmap(asks)))
+
+
+@app.local_entrypoint()
+def places(steps: str = "atlas,stations,pick,forecast"):
+    """Choose the MADIS stations to learn from, describe their ground, and read GEFS there."""
+    import io
+    import time
+
+    import polars as pl
+
+    from weather import store
+
+    start = time.time()
+    if "atlas" in steps:
+        print(settle_places.remote("atlas"), f"{time.time() - start:.0f} s", flush=True)
+    if "stations" in steps:
+        held = pl.read_parquet(io.BytesIO(b"".join(volume.read_file("stations.parquet"))))
+        done = settle_places.remote("stations", None, _described(held))
+        print(f"{done.height} stations described again, {time.time() - start:.0f} s", flush=True)
+    if "pick" in steps:
+        picked = settle_places.remote("pick")
+        print(f"{picked.height} places picked", flush=True)
+        done = settle_places.remote("places", picked, _described(picked))
+        print(f"{done.height} kept, {time.time() - start:.0f} s", flush=True)
+        print(done.group_by("network").len().sort("len", descending=True).head(14), flush=True)
+    if "forecast" in steps:
+        wall = cpu = lost = 0.0
+        asks = [("places", i) for i in store.operational_inits()]
+        for r in forecast.starmap(asks, return_exceptions=True, order_outputs=False):
+            if isinstance(r, Exception):
+                lost += 1
+                print(f"places failed: {str(r)[:200]}", flush=True)
+            else:
+                wall, cpu = wall + r["wall"], cpu + r["cpu"]
+        print(f"{len(asks)} runs, {lost:.0f} failed, {wall / len(asks):.0f} s and {cpu / len(asks):.0f} processor s each, "
+              f"{time.time() - start:.0f} s in all", flush=True)
 
 
 @app.local_entrypoint()

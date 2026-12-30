@@ -7,7 +7,6 @@ same weather. So each station and run gives one window from each lead band, at a
 
 from __future__ import annotations
 
-import pickle
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -15,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import climate, gefs, stations, store, windows
+from . import climate, files, gefs, stations, store, windows
 from .place import Kriging, Sites, settle
 
 EPOCH = datetime(1970, 1, 1)
@@ -212,10 +211,17 @@ def fit_bulletins(root: str | Path, runs: int = 24, width: int = 3) -> str:
             forecast = forecast_windows(steps, first, last, width)[:200]
             samples.append((read_blend(root, init, steps, first, last, width)[:200], forecast))
     made = Bulletins.fit(pl.read_parquet(root / "stations.parquet"), samples)
-    (root / "cases").mkdir(parents=True, exist_ok=True)
-    (root / "cases" / "bulletins.pickle").write_bytes(pickle.dumps(made))
+    files.save(root / "cases" / "bulletins.npz", made)
     return "; ".join(f"{n}: reach {k.reach:.0f} km, climb {k.climb:.0f} m, own {k.own:.2f}"
                      for n, k in zip(BLEND, made.kriging))
+
+
+def read_bulletins(root: str | Path, table: pl.DataFrame) -> Bulletins:
+    """``Bulletins`` as positions in ``table``, which may hold only some of the stations of the store."""
+    held = files.load(Path(root) / "cases" / "bulletins.npz")
+    every = pl.read_parquet(Path(root) / "stations.parquet")["id"].to_list()
+    place = {name: i for i, name in enumerate(table["id"].to_list())}
+    return replace(held, stations=np.array([place[every[int(i)]] for i in held.stations]))
 
 
 def read_blend(root: str | Path, init: datetime, steps: np.ndarray, first: int, last: int, width: int) -> np.ndarray:
@@ -263,18 +269,24 @@ class Observations:
         return np.full(self.values.shape[1:], np.nan, dtype=np.float32)
 
 
-def latest_gap(steps: np.ndarray, observations: Observations, start: int) -> tuple[np.ndarray, np.ndarray]:
-    """The last reading a caller has, minus the forecast for it: temperature now, and wind over the last 3 hours."""
+def gap_of(steps: np.ndarray, seen: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The last reading a caller has, minus the forecast for it: temperature now, and wind over the last 3 hours.
+
+    ``seen`` is ``(3, fields, stations)``: the readings at hours 4, 5, and 6 of the run.
+    """
     last = int((store.ISSUE_DELAY - store.OBSERVATION_DELAY) / timedelta(hours=1))
     weights = windows.line_weights(gefs.STEPS, np.arange(last - 2, last + 1) - 0.005, 0.01)
-    speed, warmth = steps[:, gefs.NAMES.index("speed")], steps[:, 0]
-    seen = np.stack([observations.at(start + h) for h in range(last - 2, last + 1)])
-    of_t = seen[:, 0] - weigh(weights, warmth)
-    of_wind = seen[:, 1] - weigh(weights, speed)
-    with np.errstate(invalid="ignore"):
-        count = np.isfinite(of_wind).sum(0)
-        wind = np.where(count >= 2, np.nansum(of_wind, 0) / np.maximum(count, 1), np.nan)
+    of_t = seen[:, 0] - weigh(weights, steps[:, 0])
+    of_wind = seen[:, 1] - weigh(weights, steps[:, gefs.NAMES.index("speed")])
+    count = np.isfinite(of_wind).sum(0)
+    wind = np.where(count >= 2, np.nansum(of_wind, 0) / np.maximum(count, 1), np.nan)
     return np.where(np.isfinite(of_t[-1]), of_t[-1], of_t[-2]), wind
+
+
+def latest_gap(steps: np.ndarray, observations: Observations, start: int) -> tuple[np.ndarray, np.ndarray]:
+    """``gap_of`` for the run that began ``start`` hours after 1970."""
+    last = int((store.ISSUE_DELAY - store.OBSERVATION_DELAY) / timedelta(hours=1))
+    return gap_of(steps, np.stack([observations.at(start + h) for h in range(last - 2, last + 1)]))
 
 
 def first_day_error(steps: np.ndarray, observations: Observations, start: int, width: int) -> np.ndarray:
@@ -308,7 +320,7 @@ def build(root: str | Path, kind: str, year: int, width: int = 3, bands: int = 5
     seen = Observations(root, years)
     first, last = BANDS[0][0], BANDS[-1][1]
     if kind == "operational":
-        bulletins = pickle.loads((root / "cases" / "bulletins.pickle").read_bytes())
+        bulletins = files.load(root / "cases" / "bulletins.npz")
         hidden = bulletins.hidden()
     frames, gaps, errors = [], [], []
     for init in inits:
@@ -349,6 +361,48 @@ def build(root: str | Path, kind: str, year: int, width: int = 3, bands: int = 5
     np.savez_compressed(root / "cases" / f"{kind}_{year}_state.npz", init=np.array([hours_since(i) for i in inits]),
                         gap=np.array(gaps, dtype=np.float32), error=np.array(errors, dtype=np.float32))
     return f"{kind} {year}: {sum(f.height for f in frames)} cases from {len(frames)} runs"
+
+
+def build_places(root: str | Path, year: int, width: int = 3) -> str:
+    """Write one year of cases at the places of ``places.parquet``: each reading from MADIS, with every run that
+    forecast it one to three days ahead. NBM is carried there from the stations with bulletins."""
+    root = Path(root)
+    places = pl.read_parquet(root / "places.parquet")
+    number = places.select("network", "id").with_row_index("station")
+    bulletins = files.load(root / "cases" / "bulletins.npz")
+    hidden, sites = bulletins.hidden(), Sites.of(places)
+    weights = [k.weights(sites)[0] for k in bulletins.kriging]
+    first, last = BANDS[0][0], store.PLACE_LEAD
+    hours = [h for h in store.local_hours() if (root / "mesonet" / str(h.year) / f"{h:%Y%m%d%H}.parquet").exists()]
+    frames = []
+    for init in [i for i in store.operational_inits() if i.year == year]:
+        steps, there = read_steps(root, "operational", init), read_steps(root, "places", init)
+        # A reading covers the hour that begins at its stamp, and a window is centered half its width after it starts.
+        leads = {int((h - init) / timedelta(hours=1)) - (width - 1) // 2: h for h in hours}
+        leads = {lead: h for lead, h in leads.items() if first <= lead <= last}
+        if steps is None or there is None or not leads:
+            continue
+        rows = np.array(sorted(leads)) - first
+        near = forecast_windows(steps, first, last, width)[rows]
+        far = forecast_windows(there, first, last, width)[rows]
+        blend = read_blend(root, init, steps, first, last, width)[rows]
+        carried = bulletins.carry(blend, near, hidden, (weights, far))
+        for i, lead in enumerate(sorted(leads)):
+            seen = pl.read_parquet(root / "mesonet" / str(leads[lead].year) / f"{leads[lead]:%Y%m%d%H}.parquet")
+            seen = seen.join(number, on=["network", "id"], how="inner").sort("station")
+            who = seen["station"].to_numpy()
+            columns = {name: far[i, k, who] for k, name in enumerate(FORECAST)}
+            columns |= {name: carried[i, k, who] for k, name in enumerate(BLEND)}
+            frames.append(pl.DataFrame({
+                "station": who.astype(np.int16), "init": np.full(len(who), hours_since(init), np.int32),
+                "lead": np.full(len(who), lead, np.int16), **columns,
+                "y_t": (seen["t"].cast(pl.Float64) * 1.8 + 32).cast(pl.Float32),
+                "y_wind": (seen["wind"].cast(pl.Float64) * MPH).cast(pl.Float32),
+            }).fill_null(float("nan")).filter(pl.col("t").is_finite(), pl.col("speed").is_finite()))
+    if not frames:
+        return f"places {year}: none"
+    pl.concat(frames).write_parquet(root / "cases" / f"places_{year}.parquet", compression="zstd")
+    return f"places {year}: {sum(f.height for f in frames)} cases from {len(frames)} hours"
 
 
 def build_tally(root: str | Path, year: int, width: int = 3) -> str:

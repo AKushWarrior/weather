@@ -1,0 +1,65 @@
+import numpy as np
+
+from weather import local
+from weather.learn import Batch
+from weather.place import Sites
+
+
+def _sites(rng, n):
+    return Sites(rng.uniform(34, 44, n), rng.uniform(-104, -88, n), rng.uniform(100, 900, n), rng.normal(0, 30, n),
+                 rng.uniform(0, 20, n), rng.normal(0, 60, n))
+
+
+def _batch(rng, n, runs, each):
+    """``each`` cases of every point, spread over ``runs`` runs, at all hours and in all seasons."""
+    size = n * each
+    run = rng.integers(0, runs, size)
+    init = 438000 + run * 41
+    return Batch({"init": init, "lead": rng.integers(7, 72, size), "speed": rng.gamma(4, 2, size)}, np.repeat(np.arange(n), each),
+                 np.ones(size, dtype=np.int8), run)
+
+
+def test_each_place_gets_its_own_difference_back():
+    rng = np.random.default_rng(0)
+    batch, longitude = _batch(rng, 6, 300, 900), np.full(6, -95.0)
+    truth = rng.normal(size=(6, local.BASIS))
+    x = local.basis(batch, longitude)
+    left = (x * truth[batch.point]).sum(1) + rng.normal(size=len(batch))
+    kept, value, noise = local.solve_each(batch, x, left, np.ones(len(batch)), 7)
+    assert kept.tolist() == [0, 1, 2, 3, 4, 5]
+    off = value - truth
+    assert np.abs(off).max() < 0.35
+    # The stated variance is about the size of the error, apart from the small pull toward zero.
+    assert 0.3 < (off**2).mean() / noise.mean() < 5
+
+
+def test_a_trait_and_a_network_habit_are_told_apart():
+    rng = np.random.default_rng(1)
+    n = 500
+    sites, trait = _sites(rng, n), rng.normal(size=(n, 5))
+    network = rng.integers(-1, 3, n)
+    kind = np.where(network < 0, local.SITED, local.LOOSE)
+    habit = np.array([2.0, -1.0, 0.5, 0.0])[network]
+    slope = np.array([1.5, 0, 0, -0.7, 0])
+    noise = np.full((n, 2), 0.05)
+    value = np.stack([trait @ slope + habit, -(trait @ slope) + habit], axis=1) + rng.normal(size=(n, 2)) * np.sqrt(0.05)
+    made = local.Surface.fit(sites, trait, network, kind, value, noise, most=300)
+    to, there = _sites(rng, 200), rng.normal(size=(200, 5))
+    said = made.at(to, there)
+    # A place asked for has no sensor, so no network's habit is in the answer.
+    np.testing.assert_allclose(said[:, 0], there @ slope, atol=0.5)
+    np.testing.assert_allclose(said[:, 1], -(there @ slope), atol=0.5)
+
+
+def test_moving_a_forecast():
+    where, scale = np.array([50.0, 50.0]), np.array([3.0, 3.0])
+    moved, wide = local.shifted("t", where, scale, np.array([-4.0, 0.0]), 4.0)
+    assert moved.tolist() == [46.0, 50.0] and wide.tolist() == [5.0, 5.0]
+    moved, wide = local.shifted("wind", np.array([10.0, 10.0]), np.array([2.0, 2.0]), np.array([0.5, -3.0]), 0.0)
+    assert moved.tolist() == [15.0, 2.5] and wide.tolist() == [3.0, 0.5]
+
+
+def test_kinds_and_habits():
+    kind, habit = local.kind_of(["RAWS", "APRSWXNET", "CRN", "MesoWest", "APRSWXNET"])
+    assert kind.tolist() == [local.SITED, local.LOOSE, local.SITED, local.LOOSE, local.LOOSE]
+    assert habit.tolist() == [-1, 0, -1, 1, 0]

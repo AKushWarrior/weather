@@ -8,6 +8,7 @@ and small enough to fetch in a second.
 from __future__ import annotations
 
 import json
+import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
@@ -25,9 +26,16 @@ SECTORS = 8
 #: ``height`` in meters; ``rise_near`` and ``rise_far``, the height above the mean within 2 and 10 km; ``relief``, the
 #: standard deviation of height within 10 km; ``slope_east`` and ``slope_north`` over 4 km, in meters a kilometer;
 #: ``water_km``, the distance to open water, at most 20; ``water``, its share of the square; then the mean log
-#: roughness length within 3 km and the share of water within 20 km, for eight sectors clockwise from north.
+#: roughness length within 3 km and the share of water within 20 km, for eight sectors clockwise from north; then how
+#: built up the ground is within 600 m and 3 km, and the share under trees within the same distances. A city and a
+#: forest are equally rough and warm the air in opposite ways.
 FIELDS = ("height", "rise_near", "rise_far", "relief", "slope_east", "slope_north", "water_km", "water",
-          *(f"rough_{i}" for i in range(SECTORS)), *(f"lake_{i}" for i in range(SECTORS)))
+          *(f"rough_{i}" for i in range(SECTORS)), *(f"lake_{i}" for i in range(SECTORS)),
+          "built_near", "built_far", "trees_near", "trees_far")
+
+#: How much of the ground is paved or roofed in each developed NLCD class: the middle of the class's own range.
+_BUILT = {21: 0.1, 22: 0.35, 23: 0.65, 24: 0.9}
+_TREES = (41, 42, 43, 90)
 
 #: Roughness lengths in meters by NLCD class, from the table AERSURFACE uses (EPA), averaged over seasons.
 _ROUGHNESS = {11: 0.001, 12: 0.002, 21: 0.03, 22: 0.3, 23: 0.6, 24: 0.9, 31: 0.05, 41: 1.0, 42: 1.3, 43: 1.15,
@@ -63,7 +71,15 @@ def _land_cover(latitude: float, longitude: float) -> np.ndarray:
     query = [("service", "WCS"), ("version", "2.0.1"), ("request", "GetCoverage"), ("coverageId", COVERAGE),
              ("format", "image/geotiff"), ("subset", f"X({x - HALF:.0f},{x + HALF:.0f})"),
              ("subset", f"Y({y - HALF:.0f},{y + HALF:.0f})"), ("scaleFactor", "0.125")]
-    body = net.get(f"{LAND_COVER}?{urllib.parse.urlencode(query)}")
+    url = f"{LAND_COVER}?{urllib.parse.urlencode(query)}"
+    for wait in (2, 10, 0):
+        body = net.get(url)
+        # A busy service answers 200 with a page of XML in place of the map.
+        if body[:2] in (b"II", b"MM"):
+            break
+        if not wait:
+            raise OSError(f"{LAND_COVER} gave no map at {latitude}, {longitude}: {body[:200]!r}")
+        time.sleep(wait)
     with MemoryFile(body) as held, held.open() as source:
         cover = source.read(1)
         # Near the edge of the grid the service returns only the part it covers. Place that part in a full square.
@@ -114,8 +130,13 @@ def describe(latitude: float, longitude: float) -> np.ndarray:
     sector = (bearing // (360 / SECTORS)).astype(int)
     rough = [float(log_rough[(sector == k) & (away <= 3000)].mean()) for k in range(SECTORS)]
     lake = [float(water[(sector == k) & (away <= HALF)].mean()) for k in range(SECTORS)]
+    built = np.zeros(cover.shape)
+    for kind, paved in _BUILT.items():
+        built[cover == kind] = paved
+    trees = np.isin(cover, _TREES)
+    shares = [float(of[away <= reach].mean()) for of in (built, trees) for reach in (600, 3000)]
     return np.array([height, height - near.mean(), height - far.mean(), far.std(), *slope, min(distance, HALF / 1000),
-                     water[away <= HALF].mean(), *rough, *lake], dtype=np.float64)
+                     water[away <= HALF].mean(), *rough, *lake, *shares], dtype=np.float64)
 
 
 def describe_many(latitude: np.ndarray, longitude: np.ndarray, parallel: int = 6) -> np.ndarray:
@@ -123,8 +144,8 @@ def describe_many(latitude: np.ndarray, longitude: np.ndarray, parallel: int = 6
 
     def one(place: tuple[float, float]) -> np.ndarray:
         path = net.cache_dir("terrain") / f"{place[0]:.4f}_{place[1]:.4f}.json"
-        if path.exists():
-            return np.array(json.loads(path.read_text()))
+        if path.exists() and len(kept := json.loads(path.read_text())) == len(FIELDS):
+            return np.array(kept)
         values = describe(*place)
         path.write_text(json.dumps(values.tolist()))
         return values

@@ -6,20 +6,26 @@ Layout, under one root:
 * ``reforecast/2004/2004010500.npz`` and ``operational/...``: ``steps`` by ``gefs.NAMES`` by station.
 * ``nbm/2024/2024010100.npz``: the NBM run a caller would have had when that GEFS run was issued.
 * ``observations/2024.npz``: hours of the year by ``stations.FIELDS`` by station.
+* ``mesonet/2024/2024010112.parquet``: the readings of one hour from MADIS, a row for each station.
+* ``places.parquet``: the stations of MADIS that are learned from, with the same columns as ``stations.parquet``.
+* ``places/2024/2024010100.npz``: the first three days of a GEFS run at each of them.
+* ``atlas/2024_1.npz``: sums over some of a season's hours for the atlas of ``urma``, and ``atlas.npz``, the atlas.
 
-The station axis has the same order in every file.
+The station axis has the same order in every ``.npz`` file.
 """
 
 from __future__ import annotations
 
+import io
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 
-from . import gefs, nbm, net, stations, terrain
+from . import gefs, mesonet, nbm, net, stations, terrain, urma
 from .grid import Sampler
 
 #: Hours from a run's start until its last step is published. The step for day 16 reached AWS between 6 h 28 min and
@@ -46,6 +52,16 @@ def reforecast_inits() -> list[datetime]:
 def operational_inits() -> list[datetime]:
     first = datetime(2020, 9, 24)
     return [first + k * OPERATIONAL_EVERY for k in range(int((END - first) / OPERATIONAL_EVERY) + 1)]
+
+
+#: Between hours read from MADIS and URMA. Every 35th hour takes each hour of the day in turn, and the readings only
+#: have to show what a place is like on average.
+LOCAL_EVERY = timedelta(hours=35)
+
+
+def local_hours() -> list[datetime]:
+    first = datetime(2020, 9, 24, 12)
+    return [first + k * LOCAL_EVERY for k in range(int((END - first) / LOCAL_EVERY) + 1)]
 
 
 def nbm_run(init: datetime) -> datetime:
@@ -92,11 +108,63 @@ def choose_stations(root: str | Path, least: int = 150_000) -> pl.DataFrame:
     return table
 
 
+#: The last lead read at the places of ``places.parquet``. How a place differs from its surroundings shows best while the
+#: forecast itself is good.
+PLACE_LEAD = 72
+
+
+def _mesonet(root: str | Path) -> pl.DataFrame:
+    """Every station of the MADIS files with where it stands and how many readings it has."""
+    paths = sorted((Path(root) / "mesonet").glob("*/*.parquet"))
+    # Whole files read at once. A lazy scan reads each in small pieces, which over a network disk took minutes.
+    with ThreadPoolExecutor(32) as pool:
+        held = pl.concat(pool.map(lambda p: pl.read_parquet(io.BytesIO(p.read_bytes())), paths))
+    return (
+        held.group_by("network", "id")
+        .agg(pl.col("latitude", "longitude", "elevation").median(), t=pl.col("t").count(), wind=pl.col("wind").count(),
+             moved=pl.max_horizontal(pl.col("latitude").max() - pl.col("latitude").min(),
+                                     pl.col("longitude").max() - pl.col("longitude").min()))
+        .sort("network", "id")
+    )
+
+
+def pick_places(root: str | Path, least: int = 300, apart: float = 0.15) -> pl.DataFrame:
+    """The MADIS stations to learn from, before their ground is known.
+
+    A station needs ``least`` readings and a fixed address. One within a kilometer of an airport's station is likely the
+    same instruments under another name. Of the networks without a standard for siting, the longest record is kept in
+    each box of ``apart`` degrees.
+    """
+    held = _mesonet(root).filter(pl.max_horizontal("t", "wind") >= least, pl.col("moved") < 0.01)
+    known = pl.read_parquet(Path(root) / "stations.parquet")
+    a, b = known["latitude"].to_numpy(), known["longitude"].to_numpy()
+    x, y = held["latitude"].to_numpy(), held["longitude"].to_numpy()
+    near = np.array([np.hypot((a - p) * 111.2, (b - q) * 111.2 * np.cos(np.radians(p))).min() for p, q in zip(x, y)])
+    held = held.filter(pl.Series(near > 1.0)).with_columns(sited=pl.col("network").is_in(list(mesonet.SITED)))
+    # Two networks can carry one station. The copy from a network with a standard is kept.
+    held = held.sort(["sited", "t", "network", "id"], descending=[True, True, False, False]).unique(
+        [pl.col("latitude").round(2), pl.col("longitude").round(2)], keep="first", maintain_order=True)
+    box = [(pl.col("latitude") / apart).floor(), (pl.col("longitude") / apart).floor()]
+    rest = held.filter(~pl.col("sited")).unique(box, keep="first", maintain_order=True)
+    return pl.concat([held.filter("sited"), rest]).sort("network", "id").drop("moved")
+
+
+def write_places(root: str | Path, picked: pl.DataFrame, ground: np.ndarray, off: float = 40.0) -> pl.DataFrame:
+    """Keep the places whose stated elevation agrees with the ground at their coordinates."""
+    table = picked.with_columns(**{f"ground_{f}": pl.Series(ground[:, i]) for i, f in enumerate(terrain.FIELDS)},
+                                name=pl.col("id"), icao=pl.lit(""))
+    table = table.filter((pl.col("elevation") - pl.col("ground_height")).abs() <= off)
+    sampler = Sampler(table["latitude"].to_numpy(), table["longitude"].to_numpy())
+    table = table.with_columns(model_height=pl.Series(gefs.terrain(sampler).astype(float)))
+    table.write_parquet(Path(root) / "places.parquet")
+    return table
+
+
 def write_forecast(root: str | Path, kind: str, init: datetime) -> str:
     path = path_of(root, kind, init)
     if path.exists():
         return "kept"
-    table = pl.read_parquet(Path(root) / "stations.parquet")
+    table = pl.read_parquet(Path(root) / ("places.parquet" if kind == "places" else "stations.parquet"))
     sampler = Sampler(table["latitude"].to_numpy(), table["longitude"].to_numpy())
     if kind == "nbm":
         run, hours, values = nbm.newest(nbm_run(init), table["icao"].to_list())
@@ -107,6 +175,8 @@ def write_forecast(root: str | Path, kind: str, init: datetime) -> str:
         return "written"
     if kind == "reforecast":
         values = gefs.reforecast(init, sampler, table["model_height"].to_numpy().astype(np.float32))
+    elif kind == "places":
+        values = gefs.operational(init, sampler, [int(k) for k in gefs.STEPS if k <= PLACE_LEAD + 24])
     else:
         values = gefs.operational(init, sampler)
     _save(path, values=gefs.pack(values))
@@ -120,3 +190,38 @@ def write_observations(root: str | Path, year: int) -> str:
     table = pl.read_parquet(Path(root) / "stations.parquet")
     _save(path, values=stations.read_year(table["id"].to_list(), year, parallel=8))
     return "written"
+
+
+def write_mesonet(root: str | Path, hour: datetime) -> str:
+    path = Path(root) / "mesonet" / str(hour.year) / f"{hour:%Y%m%d%H}.parquet"
+    if path.exists():
+        return "kept"
+    frame = mesonet.read(hour)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    scratch = path.with_suffix(f".{os.getpid()}.part")
+    frame.write_parquet(scratch, compression="zstd")
+    scratch.replace(path)
+    return "written"
+
+
+def write_atlas(root: str | Path, season: int, part: int, hours: list[datetime]) -> str:
+    path = Path(root) / "atlas" / f"{season}_{part}.npz"
+    if path.exists():
+        return "kept"
+    gram, sums, lost = urma.accumulate(hours)
+    _save(path, gram=gram, lost=np.array(lost), **sums)
+    return "written"
+
+
+def merge_atlas(root: str | Path) -> str:
+    """Solve for the atlas from every part."""
+    gram, sums = 0.0, {}
+    paths = sorted((Path(root) / "atlas").glob("*.npz"))
+    for path in paths:
+        with np.load(path) as held:
+            gram = gram + held["gram"]
+            for name in urma.VARIABLES:
+                sums[name] = sums.get(name, 0) + held[name]
+    made = urma.solve(gram, sums)
+    np.savez(Path(root) / "atlas.npz", **made)
+    return f"{len(paths)} parts, {int(gram[0, 0, 0])} hours"

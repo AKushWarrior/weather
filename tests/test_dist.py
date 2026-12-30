@@ -30,3 +30,11 @@ def test_quantile_score_is_close_to_exact():
     for name in ("t", "wind"):
         held = dist.QUANTILE[name](dist.LEVELS[None], m[:, None], s[:, None])
         assert np.allclose(dist.quantile_crps(y, held), dist.CRPS[name](y, m, s)[0], rtol=0.01)
+
+
+def test_levels_and_quantiles_undo_each_other():
+    q = dist.normal_quantile(dist.LEVELS, np.array([[50.0]]), np.array([[8.0]])).reshape(1, 1, -1)
+    for level in (0.003, 0.1, 0.5, 0.77, 0.999):
+        x = dist.at_levels(q, level)[0]
+        np.testing.assert_allclose(dist.level_of(q, x), level, atol=1e-6)
+        np.testing.assert_allclose(x, dist.normal_quantile(level, 50.0, 8.0), atol=1e-6)

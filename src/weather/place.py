@@ -8,7 +8,7 @@ difference in height. How fast they fall, and how much of a station's value belo
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import polars as pl
@@ -84,6 +84,10 @@ class Kriging:
     noise: np.ndarray
     values: np.ndarray  # (stations, coefficients)
     scale: np.ndarray  # the variance of each coefficient about its trend
+
+    def only(self, keep: np.ndarray) -> Kriging:
+        """The same kernel over some of the stations."""
+        return replace(self, sites=self.sites[keep], noise=self.noise[keep], values=self.values[keep])
 
     @staticmethod
     def _shared(a: Sites, b: Sites, reach: float, climb: float) -> np.ndarray:

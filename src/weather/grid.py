@@ -30,6 +30,27 @@ def decode(message: bytes) -> np.ndarray:
     return values.reshape(rows, columns).astype(np.float32)
 
 
+def decode_flat(message: bytes) -> np.ndarray:
+    """One GRIB2 message on a Lambert grid as ``(rows, columns)``, south to north and west to east."""
+    import eccodes
+
+    handle = eccodes.codes_new_from_message(message)
+    try:
+        columns, rows = eccodes.codes_get(handle, "Nx"), eccodes.codes_get(handle, "Ny")
+        values = eccodes.codes_get_values(handle)
+        if eccodes.codes_get(handle, "bitmapPresent"):
+            values = np.where(values == eccodes.codes_get(handle, "missingValue"), np.nan, values)
+        if not eccodes.codes_get(handle, "jScansPositively"):
+            raise ValueError("expected a grid that runs north")
+        crossed = eccodes.codes_get(handle, "alternativeRowScanning")
+    finally:
+        eccodes.codes_release(handle)
+    out = values.reshape(rows, columns).astype(np.float32)
+    if crossed:  # Every second row runs from east to west.
+        out[1::2] = out[1::2, ::-1].copy()
+    return out
+
+
 @dataclass(frozen=True)
 class Sampler:
     """Bilinear reads of a global grid at ``n`` points and at each point's four neighbors.
