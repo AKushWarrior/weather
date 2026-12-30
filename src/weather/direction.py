@@ -442,6 +442,17 @@ def read_by_mode(batch: Batch) -> Batch:
     return name_outcome(batch)
 
 
+def blank_nbm(batch: Batch) -> None:
+    empty = np.full(len(batch), np.nan, np.float32)
+    batch.frame |= {f"{source}_{name}": empty for source in ("own", "nbm") for name in ("x", "y", "wind", "wind_sd", "direction")}
+
+
+def without_nbm(batch: Batch) -> Batch:
+    """The same for runs that no NBM went with: its columns are there and empty."""
+    blank_nbm(batch)
+    return name_outcome(batch)
+
+
 def name_outcome(batch: Batch) -> Batch:
     f = batch.frame
     f["y_direction"] = degrees(np.stack([f["y_x"], f["y_y"]])).astype(np.float32)
@@ -502,9 +513,10 @@ class Compass:
     roses: Roses
     messenger: Messenger
     gefs: Needle
-    blend: Needle
-    nbm: Needle
-    bulletin: Needle
+    #: These three read NBM. They are None in a model learned from the years before it was archived.
+    blend: Needle | None
+    nbm: Needle | None
+    bulletin: Needle | None
     effects: dict[str, Effects]
     #: Stage 2 by parent and mode. What a station did itself deserves more weight than what its neighbors suggest.
     placed: dict[tuple[str, int], Needle]
@@ -696,16 +708,20 @@ def train(ground: Ground, stations: np.ndarray, past: Batch | None, recent: Batc
     made = {}
     for which, source in (("blend", "nbm"), ("nbm", "nbm"), ("bulletin", "own")):
         rows = pick(good[has_nbm(recent, source)[good]])
+        if not len(rows):
+            continue
         read, truth = evidence(recent[rows], known, which), outcome(recent, rows)
         made[which] = _pulled(read, truth, late[rows], gefs, log) if which == "blend" else fit(read, truth, _evenly(read.lead))
-    out = Compass(roses, messenger, gefs, made["blend"], made["nbm"], made["bulletin"], {}, {})
+    out = Compass(roses, messenger, gefs, made.get("blend"), made.get("nbm"), made.get("bulletin"), {}, {})
     for which, source in (("nbm", "nbm"), ("bulletin", "own")):
+        if which not in made:
+            continue
         rows = np.flatnonzero(late & np.isfinite(recent.frame["y_direction"]) & has_nbm(recent, source))
         eta = made[which].predict(evidence(recent[rows], known, which))
         out.nbm_spread[which] = Spread.fit(resultant(np.clip(np.hypot(*eta), 0, _MOST_SURE)), off(unit(eta), outcome(recent, rows)),
                                            recent.frame["lead"][rows], recent.mode[rows])
     log("direction: parents fitted")
-    for which in ("gefs", "blend"):
+    for which in ("gefs", "blend") if "blend" in made else ("gefs",):
         rows = good if which == "gefs" else good[has_nbm(recent)[good]]
         pieces = []
         for batch, by, keep in ((recent, getattr(out, which), rows), *(((past, old, before),) if old and which == "gefs" else ())):

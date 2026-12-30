@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import cases, direction, dist, drift, files, learn, local, past, store, tune, urma
+from . import amount, cases, direction, dist, drift, learn, local, past, store, tune, urma
 from .cases import BAND_NAMES, usable
 from .config import TrainConfig
 from .learn import AWAY, OWN, Batch, Network
@@ -24,6 +24,13 @@ from .store import PLACE_LEAD
 SEASON_START = 7  # A season runs from July 1, which keeps each winter whole.
 #: The speed, in mph, from which a forecast wind counts as windy.
 WINDY = 10.0
+#: The seasons that each model of the reforecast's years is taught on, by the first season it serves. The reforecast starts in
+#: January 2000, so all but the first are taught before they serve. The first can't be, and what it says of 2000 to 2005
+#: comes from a model that knows the years after.
+EDITIONS = {1999: (2005, 2018), 2005: (1999, 2004), 2008: (1999, 2007), 2011: (1999, 2010), 2014: (1999, 2013), 2017: (1999, 2016),
+            2020: (1999, 2019)}
+#: The year the older reforecast starts names the model taught on it, which serves the days that the newer one lacks.
+BEFORE = 1984
 UNITS = {"t": "deg F", "wind": "mph", "wet": "nats", "direction": "degrees"}
 #: In order: each is one step richer than the one before it, except that NBM stands beside the ladder. ``nbm`` is the
 #: station's own bulletin, corrected. ``nbm_carried`` is what a point without a bulletin gets from those around it.
@@ -219,6 +226,54 @@ def forecasts(pooled: learn.Pooled, variable: str, batch: Batch, network: Networ
     return out
 
 
+def scored(pooled: learn.Pooled, variable: str, batch: Batch, group: np.ndarray, network: Network) -> pl.DataFrame:
+    """The sums for one variable. Those of the chance of precipitation are followed by those of its amount, as ``rain``."""
+    sums = tabulate(variable, batch, group, forecasts(pooled, variable, batch, network))
+    if variable != "wet" or pooled.fitted[variable].amount is None:
+        return sums
+    batch = batch[there := np.isfinite(batch.frame["y_rain"])]
+    more = tabulate(variable, batch, group[there], rain_forecasts(pooled, batch, network)).with_columns(variable=pl.lit("rain"))
+    return pl.concat([sums, more])
+
+
+def rain_forecasts(pooled: learn.Pooled, batch: Batch, network: Network) -> dict[str, dict]:
+    """Every method's score for the precipitation total of each case, in hundredths of an inch, the step a gauge records."""
+    from scipy.stats import gamma
+
+    fitted, amounts = pooled.fitted["wet"], pooled.fitted["wet"].amount
+    out = {name: {k: np.empty(len(batch)) for k in ("score", "error", "inside")} for name in ("climatology", "gefs_raw", "stage_1", "stage_3")}
+    chance = lambda x: 1 / (1 + np.exp(-np.asarray(x, float)))
+    rng = np.random.default_rng(0)
+    for at in range(0, len(batch), 200_000):
+        cut = slice(at, at + 200_000)
+        part = batch[cut]
+        b, wet = learn.band(part.frame["lead"]), learn.target(part, "wet") > 0.5
+        y = np.where(wet, amount.recorded(part.frame["y_rain"].astype(float)), 0.0)
+        felt = np.where(wet, y + rng.uniform(-amount.HALF, amount.HALF, len(y)), 0.0)
+        made, reach = learn.grown(fitted, part, network), learn.has_nbm(part, "wet")
+        first = np.empty(len(part))
+        for which, rows in (("blend", np.flatnonzero(reach)), ("gefs", np.flatnonzero(~reach))):
+            if len(rows):
+                first[rows] = getattr(fitted, which).predict(learn.terms(part[rows], network.normals, network.ground, "wet", which))[0]
+        rain, sd = part.frame["rain"].astype(float), part.frame["rain_sd"].astype(float)
+        k = np.clip((rain / np.maximum(sd / 2, 1e-3)) ** 2, 0.02, 50)
+        members = gamma.ppf(dist.LEVELS[None], k[:, None], scale=(np.maximum(rain, 1e-3) / k)[:, None])
+        held = {"climatology": (chance(network.normals.at(part, "wet")[0]), np.tile(amounts.usual, (len(part), 1))),
+                "stage_1": (chance(first), amounts.first.at(made["amount_first"], b)),
+                "stage_3": (chance(made["location"]), amounts.scatter.at(made["amount"], b))}
+        for name in out:
+            if name == "gefs_raw":
+                q, share = members, np.where(wet, dist.level_of(members, felt), 0.0)
+            else:
+                p, given = held[name]
+                q = amount.totals(p, given)
+                share = np.where(wet, 1 - p + p * dist.level_of(given, felt), rng.uniform(size=len(p)) * (1 - p))
+            out[name]["score"][cut] = dist.quantile_crps(y, q) / amount.LEAST
+            out[name]["error"][cut] = np.abs(y - dist.at_levels(q, 0.5)[0]) / amount.LEAST
+            out[name]["inside"][cut] = (share >= 0.1) & (share <= 0.9)
+    return out
+
+
 def tabulate(variable: str, batch: Batch, group: np.ndarray, methods: dict[str, dict]) -> pl.DataFrame:
     """Sums by week, lead band, group, and method. Everything the report says is worked out from these."""
     y = learn.target(batch, variable)
@@ -242,8 +297,9 @@ def compare(sums: pl.DataFrame, better: str, than: str, draws: int = 2000, seed:
         both = both.filter("blend")
     wide = both.group_by("week", "method").agg(pl.col("n", "score").sum()).pivot("method", index="week",
                                                                                  values=["n", "score"]).drop_nulls()
-    if wide.height < 8:
-        return {"difference": float("nan"), "low": float("nan"), "high": float("nan"), "weeks": wide.height}
+    # NBM has no amount of precipitation here, and no model for the years before it was archived was scored against it.
+    if wide.height < 8 or both["method"].n_unique() < 2:
+        return {"difference": float("nan"), "low": float("nan"), "high": float("nan"), "weeks": 0}
     a, b = wide[f"score_{better}"].to_numpy(), wide[f"score_{than}"].to_numpy()
     n = wide[f"n_{better}"].to_numpy().astype(float)
     pick = np.random.default_rng(seed).integers(0, len(n), (draws, len(n)))
@@ -344,9 +400,75 @@ def experiment(root: str | Path, config: TrainConfig, test: tuple[int, int], var
     group = np.where(hidden[checked.point], "unseen", "seen")
     sums = []
     for variable in variables:
-        sums.append(tabulate(variable, checked, group, forecasts(pooled, variable, checked, network)))
+        sums.append(scored(pooled, variable, checked, group, network))
         log(f"{variable}: scored {len(checked):,} cases")
     return pooled, pl.concat(sums)
+
+
+def spans(first: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """The hours that the model named ``first`` in ``EDITIONS``, or ``BEFORE``, is taught on, and those it is scored on."""
+    if first == BEFORE:
+        return tuple(tuple(cases.hours_since(datetime(*day)) for day in span) for span in (((2000, 1, 1), (2020, 1, 1)), ((2020, 1, 1), (2020, 9, 24))))
+    taught = EDITIONS[first]
+    after = min((s for s in EDITIONS if s > first), default=first + 1)
+    return (season_start(taught[0]), season_start(taught[1] + 1)), (season_start(first), season_start(after))
+
+
+def edition(root: str | Path, config: TrainConfig, first: int, variable: str, hide: bool = False, log=print,
+            ) -> tuple[learn.Pooled | direction.Compass, pl.DataFrame]:
+    """A model for issue times before a year of NBM was archived, learned from a reforecast alone, and its scores on the
+    years it serves. Those from September 2020 come from the runs made on the day.
+
+    With ``hide``, the stations that ``experiment`` leaves out are left out here."""
+    root, turned = Path(root), variable == "direction"
+    kind, years = ("older", list(range(1999, 2021))) if first == BEFORE else ("reforecast", list(range(2000, 2020)))
+    table = pl.read_parquet(root / "stations.parquet")
+    if kind == "older":
+        table = table.with_columns(model_height=pl.Series(store.older_heights(root)))
+    keep = usable(table)
+    table = table.filter(pl.Series(keep))
+    hidden = clusters(table, config.unseen, config.seed) & hide
+    stations, gap = np.flatnonzero(~hidden), 24 * config.gap_days
+    (start, stop), (begin, end) = spans(first)
+    whole = list(range(max((cases.EPOCH + timedelta(hours=start)).year + (first != BEFORE), 2000), (cases.EPOCH + timedelta(hours=stop)).year))
+    # Forecasts reach 16 days past their run, so the runs next to the test are dropped on whichever side it lies.
+    start, stop = start + gap * (first in (1999, BEFORE)), stop - gap * (stop == begin)
+    runs, state = load_state(root, {kind: years}, keep, "direction_state" if turned else "state")
+    blank = direction.without_nbm if turned else learn.without_nbm
+    read = lambda a, b: load(root, kind, years, keep, runs, a, b, 1.0, 1, turned)
+    mine = read(start, stop)
+    mine = blank(assign(mine[~hidden[mine.point]], 3))
+    near, late = split_late(mine.frame["init"], stop, config.gap_days)
+    mine, late = mine[near], late[near]
+    tallies = load_tallies(root, whole, keep, "_direction" if turned else "")
+    log(f"{variable}: {len(mine):,} cases, climate of {whole[0]} to {whole[-1]}, {len(stations)} stations")
+    if first == 2020:
+        later, seen = load_state(root, {"operational": [2020, 2021]}, keep, "direction_state" if turned else "state")
+        checked = load(root, "operational", [2020, 2021], keep, later, begin, end, 0.25, 2, turned)
+        checked.run, state = checked.run + len(state), np.concatenate([state, seen])
+    else:
+        checked = read(begin, end)
+    checked.mode = np.where(hidden[checked.point], AWAY, OWN).astype(np.int8)
+    checked = blank(checked)
+    group = np.where(hidden[checked.point], "unseen", "seen")
+    if turned:
+        made, known = direction.train(learn.Ground.of(table, load_bend(root)), stations, None, mine, state, tallies, late, config, log)
+        there = np.isfinite(checked.frame["y_direction"])
+        checked = checked[there]
+        sums = by_strength(checked, group[there], direction.forecasts(made, checked, known))
+    else:
+        made, network = learn.train(table, stations, None, mine, state, tallies, late, config, (variable,), log)
+        sums = scored(made, variable, checked, group, network)
+    log(f"{variable}: scored {len(checked):,} cases")
+    return made, sums
+
+
+def taught_until(root: str | Path) -> int:
+    """The end of the last window that a model fitted on everything learned from, in hours since 1970. The last runs of the
+    store reach past its last reading, and the windows that lie there taught nothing."""
+    newest = max((Path(root) / "cases").glob("operational_????.parquet"))
+    there = pl.any_horizontal(pl.col("y_t", "y_wind", "y_rain").is_finite())
+    return pl.scan_parquet(newest).filter(there).select((pl.col("init").cast(pl.Int64) + pl.col("lead")).max()).collect().item() + 3
 
 
 def _nearest(to: Sites, held: Sites) -> np.ndarray:
@@ -830,7 +952,6 @@ def fit_direction(root: str | Path, config: TrainConfig, share: float = 1.0, pas
     recent, late = recent[near], late[near]
     fitted, _ = direction.train(learn.Ground.of(table, load_bend(root)), np.arange(len(table)), past, recent, state,
                                 load_tallies(root, list(store.YEARS), keep, "_direction"), late, config, log)
-    fitted.vanes = files.load(Path(root) / "cases" / "vanes.npz")
     return fitted
 
 

@@ -22,10 +22,25 @@ FORMAT = 1
 
 def _classes() -> dict[str, type]:
     # Imported when needed, because these modules import this one.
-    from . import cases, climate, config, direction, drift, learn, local, model, onsite, parent, place, report, tune
+    from . import (
+        amount,
+        cases,
+        climate,
+        config,
+        direction,
+        drift,
+        learn,
+        local,
+        model,
+        onsite,
+        parent,
+        place,
+        report,
+        tune,
+    )
 
-    held = (cases.Bulletins, cases.Vanes, climate.Climate, config.TrainConfig, direction.Compass,
-            direction.Effects, direction.Family, direction.Needle, direction.Roses,
+    held = (amount.Amount, amount.Scatter, cases.Bulletins, cases.Vanes, climate.Climate, config.TrainConfig,
+            direction.Compass, direction.Effects, direction.Family, direction.Needle, direction.Roses,
             direction.Setting, direction.Spread, drift.Drift, learn.Fitted, learn.Ground, learn.Messenger,
             learn.Offsets, learn.Pooled, learn.Shape, local.Lessons, local.Local, local.Shares, local.Surface, model.WeatherModel, onsite.Correction, parent.Parent,
             place.Kriging, place.Sites, report.Report, tune.Taught)

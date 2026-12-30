@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 import polars as pl
 
-from . import cases, direction, dist, drift, files, gefs, history, learn, live, local, onsite, terrain
+from . import amount, cases, direction, dist, drift, files, gefs, history, learn, live, local, onsite, terrain, validate
 from . import features as traits
 from .cases import BLEND, FORECAST
 from .config import TrainConfig
@@ -49,19 +51,21 @@ class Distribution:
 
 
 @dataclass(frozen=True)
-class Chance:
-    """The probability that at least 0.01 inch falls, with the interface of a distribution over 0 and 1."""
+class Total(Distribution):
+    """Distributions of the precipitation over each window, in inches. Much of the chance often lies at zero."""
 
-    mean: np.ndarray  # (times, locations)
+    #: The probability that at least 0.01 inch falls, the least a gauge records.
+    chance: np.ndarray  # (times, locations)
+    #: The distribution given that some does.
+    given: np.ndarray  # (times, locations, dist.LEVELS)
 
-    def quantile(self, q) -> np.ndarray:
-        q = np.asarray(q)
-        out = (self.mean[..., None] > 1 - q[None]) if q.ndim else self.mean > 1 - q
-        return out.astype(float)
+    @property
+    def mean(self) -> np.ndarray:
+        return self.expected(lambda inches: inches)
 
-    def cdf(self, x) -> np.ndarray:
-        x = np.asarray(x)
-        return np.where(x >= 1, 1.0, np.where(x >= 0, 1 - self.mean, 0.0))
+    def expected(self, function) -> np.ndarray:
+        """The mean of ``function`` of the total, which must be 0 for no precipitation. ``numpy.log1p`` is one."""
+        return amount.mean_of(self.chance, self.given, function)
 
 
 @dataclass(frozen=True)
@@ -72,6 +76,13 @@ class Bearing:
 
     mean: np.ndarray  # (times, locations)
     below: np.ndarray  # (times, locations, direction.EDGES): the chance of an angle from the mean of at most each edge
+
+    @property
+    def steadiness(self) -> np.ndarray:
+        """The length of the mean of the direction as a unit vector: 1 for a direction that is certain, 0 for one that could
+        be anything."""
+        middle = np.radians((direction.EDGES[1:] + direction.EDGES[:-1]) / 2)
+        return (np.diff(self.below, axis=-1) * np.cos(middle)).sum(-1)
 
     def arc(self, share: float = 0.8) -> tuple[np.ndarray, np.ndarray]:
         """The arc about the mean that holds ``share`` of the chance: where it starts and ends, going clockwise."""
@@ -98,8 +109,8 @@ class Bearing:
 
 @dataclass(frozen=True)
 class Forecast:
-    """Forecasts for windows that start at ``valid_times``: mean temperature in degrees Fahrenheit, mean wind speed in
-    mph, the direction the mean wind comes from, and whether at least 0.01 inch of precipitation falls.
+    """Forecasts for windows that start at ``target_times``: mean temperature in degrees Fahrenheit, mean wind speed in
+    mph, the direction the mean wind comes from, and the total precipitation in inches.
 
     ``wind_speed`` and ``wind_direction`` are the wind at the location, as its own ground, trees, and buildings leave it, 10 m
     up. ``open_wind_speed`` and ``open_wind_direction`` are the wind an airport there would measure, 10 m over open, level
@@ -114,28 +125,78 @@ class Forecast:
     issue_time: datetime
     #: The start of the GEFS run used.
     run: datetime
-    valid_times: list[datetime]
+    target_times: list[datetime]
     temperature: Distribution
     wind_speed: Distribution
     open_wind_speed: Distribution
     wind_direction: Bearing
     open_wind_direction: Bearing
-    precipitation: Chance
+    precipitation: Total
+    #: Whether the model learned from readings later than ``issue_time``. It never does for an issue time from July 2005 on.
+    weights_saw_later: bool = False
+    #: The same for the layer that sets a location apart from the airports around it, which ``open_wind_speed`` and
+    #: ``open_wind_direction`` do not use. It was learned from 2020 on, so it has for an issue time before July 2021.
+    place_saw_later: bool = False
 
-    def to_frame(self) -> pl.DataFrame:
-        """One row for each time and location, with the mean and the central 80 percent interval. That of a direction runs
-        clockwise from ``wind_direction_from`` to ``wind_direction_to``."""
-        times, locations = self.precipitation.mean.shape
-        out = {"valid_time": np.repeat(np.array(self.valid_times, dtype="datetime64[us]"), locations),
-               "location": np.tile(np.arange(locations), times)}
+    def wind_vector(self, open: bool = False) -> np.ndarray:
+        """``(2, times, locations)``: the mean wind toward the east and toward the north, in mph. Its length is less than the
+        mean speed, by more where the direction is less sure."""
+        speed, bearing = (self.open_wind_speed, self.open_wind_direction) if open else (self.wind_speed, self.wind_direction)
+        return _toward(speed.mean * bearing.steadiness, bearing.mean)
+
+    def to_frame(self, quantiles=(0.1, 0.9), of_precipitation: dict | None = None) -> pl.DataFrame:
+        """One row for each time and location, with the mean and ``quantiles`` of each amount. The first and last of
+        ``quantiles`` also set the share of the chance in the arc of each direction, which runs clockwise from
+        ``wind_direction_from`` to ``wind_direction_to``.
+
+        ``of_precipitation`` adds a column for the mean of each function in it, by name, as ``Total.expected`` works it out.
+        The mean of a curved function of the total is not the function of its mean."""
+        times, locations = self.precipitation.chance.shape
+        stamp = lambda when: np.full(times * locations, when, dtype="datetime64[us]")
+        out = {"location": np.tile(np.arange(locations), times), "issue_time": stamp(self.issue_time),
+               "target_time": np.repeat(np.array(self.target_times, dtype="datetime64[us]"), locations), "run": stamp(self.run)}
+        share = max(quantiles) - min(quantiles) if len(quantiles) > 1 else 0.0
         for name, held in (("temperature", self.temperature), ("wind_speed", self.wind_speed),
                            ("open_wind_speed", self.open_wind_speed)):
-            low, high = held.quantile(0.1), held.quantile(0.9)
-            out |= {name: held.mean.ravel(), f"{name}_p10": low.ravel(), f"{name}_p90": high.ravel()}
-        for name, bearing in (("wind_direction", self.wind_direction), ("open_wind_direction", self.open_wind_direction)):
-            start, end = bearing.arc(0.8)
-            out |= {name: bearing.mean.ravel(), f"{name}_from": start.ravel(), f"{name}_to": end.ravel()}
-        return pl.DataFrame(out | {"precipitation": self.precipitation.mean.ravel()})
+            out |= {name: held.mean.ravel(), **{f"{name}_p{100 * q:g}": held.quantile(float(q)).ravel() for q in quantiles}}
+        for name, bearing, vector in (("wind", self.wind_direction, self.wind_vector()),
+                                      ("open_wind", self.open_wind_direction, self.wind_vector(open=True))):
+            out[f"{name}_direction"] = bearing.mean.ravel()
+            if share > 0:
+                start, end = bearing.arc(share)
+                out |= {f"{name}_direction_from": start.ravel(), f"{name}_direction_to": end.ravel()}
+            out |= {f"{name}_to_east": vector[0].ravel(), f"{name}_to_north": vector[1].ravel()}
+        rain = self.precipitation
+        out |= {"precipitation_chance": rain.chance.ravel(), "precipitation": rain.mean.ravel(),
+                **{f"precipitation_p{100 * q:g}": rain.quantile(float(q)).ravel() for q in quantiles},
+                **{name: rain.expected(function).ravel() for name, function in (of_precipitation or {}).items()}}
+        return pl.DataFrame(out).with_columns(
+            weights_saw_later=self.weights_saw_later, place_saw_later=self.place_saw_later)
+
+
+def _toward(speed: np.ndarray, comes_from: np.ndarray) -> np.ndarray:
+    angle = np.radians(comes_from)
+    return -speed * np.stack([np.sin(angle), np.cos(angle)])
+
+
+@dataclass
+class _Served:
+    """One pooled model with everything about the locations that no run changes."""
+
+    pooled: Pooled
+    #: The locations, with the ground of the forecast model that this one was taught on.
+    points: pl.DataFrame
+    apart: dict[str, np.ndarray]
+    #: The layer for places away from airports, which can come from another model than the rest.
+    local: dict
+    setting: direction.Setting | None
+    ground: Ground
+    network: Network
+    known: direction.Known
+    #: The stations whose latest readings bear on the locations.
+    near: np.ndarray
+    #: Whether the layer for places away from airports learned from every year.
+    place_saw_later: bool
 
 
 @dataclass
@@ -155,59 +216,91 @@ class WeatherModel:
     bend: np.ndarray | None = None
     #: The ground at each location, as ``local.traits``.
     trait: np.ndarray | None = None
+    #: The features the caller gave as a table. The layer of a historical forecast is tuned to them again.
+    given: pl.DataFrame | None = None
 
-    def predict(self, valid_times, issue_time: datetime | None = None) -> Forecast:
-        """Forecast the window that starts at each of ``valid_times``, from what was known at ``issue_time``.
+    def __post_init__(self):
+        self._held: dict[int | None, _Served] = {}
+        self._lock = Lock()
 
-        Times are in UTC. One with a zone is converted, and one without is taken as UTC. ``issue_time`` defaults to the
-        present, and can go back to September 24, 2020. A window must start between 7 hours and 381 hours after the run
-        it is forecast from began, which is about 1 hour to 15 days after ``issue_time``.
+    def predict(self, target_times, issue_time: datetime | None = None) -> Forecast:
+        """Forecast the 3-hour window that starts at each of ``target_times``, from what was known at ``issue_time``.
+
+        Times are in UTC. One with a zone is converted, and one without is taken as UTC. A window must start between 7 hours
+        and 381 hours after the run it is forecast from began, which is about 1 hour to 15 days after ``issue_time``.
+
+        ``issue_time`` defaults to the present. For one in the past, the forecast comes from a model that learned only from
+        readings before it, so its errors are those of a real forecast. ``issue_time`` can go back to December 1984. Before
+        July 2005 there is no such model, and ``weights_saw_later`` in the result is true.
+
+        The runs before September 24, 2020, are NOAA's reforecasts: a later model run again on the weather of the time, which
+        does better than what NOAA had then. The years 2000 to 2019 have the model of 2020, and the rest that of 2012.
         """
-        width = self.config.window
-        times = [_utc(t) for t in (valid_times if np.iterable(valid_times) else [valid_times])]
         issue = live.now() if issue_time is None else _utc(issue_time)
-        run = live.newest_run(issue)
-        lead = np.array([(t - run) / timedelta(hours=1) for t in times])
-        first, last = cases.BANDS[0][0], cases.BANDS[-1][1]
-        wrong = [t for t, h in zip(times, lead) if not first <= h <= last or h != int(h)]
-        if wrong:
-            begin, end = run + timedelta(hours=first), run + timedelta(hours=last)
-            raise ValueError(f"can't forecast {wrong[0]:%Y-%m-%d %H:%M} from the run of {run:%Y-%m-%d %H}Z. A window must "
-                             f"start on the hour from {begin:%Y-%m-%d %H}:00 to {end:%Y-%m-%d %H}:00 UTC.")
-        lead = lead.astype(int)
-        table, n, m = self.pooled.table, len(self.points), len(self.pooled.table)
-        take = lambda name: np.concatenate([table[name].to_numpy(), self.points[name].to_numpy()])
-        sampler = Sampler(take("latitude"), take("longitude"))
-        live.check_version(run, sampler, take("model_height"))
-        steps = cases.to_us(gefs.operational(run, sampler, live.steps_for(lead, width, run)))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)  # leads that were not asked for have no steps
-            windows = cases.forecast_windows(steps, first, last, width)[lead - first]
-        ground = replace(Ground.of(self.points), bend=self.bend)
-        blend, vectors = self._blend(run, steps[:, :, :m], windows, lead, m, ground.sites)
-        batch = self._batch(run, lead, windows[:, :, m:], blend, vectors)
-        near, gap, turned = self._gaps(run, steps[:, :, :m], ground.sites)
-        network = self._network(ground, near, gap)
-        known = self.pooled.compass.know(ground, self.index, self._carried(self.pooled.compass.messenger, near, turned, ground.sites))
-        out = {}
-        for variable in learn.VARIABLES:
-            where, scale, levels = learn.answer(self.pooled, variable, batch, network)
-            if variable == "wet":
-                out[variable] = Chance((1 / (1 + np.exp(-where))).reshape(len(lead), n))
-                continue
-            shaped = lambda at, wide, levels=levels, v=variable: learn.quantiles(v, at, wide, levels).reshape(len(lead), n, -1)
-            if variable == "wind":
-                out["open"] = Distribution(shaped(where, scale))
-            if variable in self.apart:
-                where, scale = self.pooled.local[variable].move(batch, ground.sites.longitude, self.apart[variable], where, scale)
-            q = shaped(where, scale)
-            out[variable] = Distribution(q + self.correction.shift[None, :, None] if variable == "t"
-                                         else q * self.correction.ratio[None, :, None])
-        # A station's own record already holds what its place does to the wind.
-        for name, trait in (("open_direction", None), ("direction", self.trait)):
-            center, below = direction.answer(self.pooled.compass, batch, known, trait, self.index < 0)
-            out[name] = Bearing(center.reshape(len(lead), n), below.reshape(len(lead), n, -1))
-        return Forecast(issue, run, times, out["t"], out["wind"], out["open"], out["direction"], out["open_direction"], out["wet"])
+        run, lead = self._lead(issue, times := _times(target_times))
+        return self._from(self._serve(issue), issue, run, lead, times)
+
+    def forecast_current(self, target_times) -> Forecast:
+        """Forecast each of ``target_times`` from the newest run there is."""
+        return self.predict(target_times)
+
+    def forecast_historical(self, issue_time: datetime, target_times) -> Forecast:
+        """Forecast each of ``target_times`` as it could have been forecast at ``issue_time``. ``predict`` says how far back
+        that goes and what the model had learned from. For what the weather then was, call ``history``."""
+        return self.predict(target_times, issue_time)
+
+    def forecast_batch(self, asks, quantiles=(0.1, 0.9), of_precipitation: dict | None = None, parallel: int = 4) -> pl.DataFrame:
+        """Forecasts for many combinations at once, each GEFS run read once.
+
+        ``asks`` is a table with a row for each forecast: ``location``, the position of a location in the model;
+        ``target_time``; and ``issue_time``, without which every forecast is current. What comes back is ``asks`` with the
+        columns of ``Forecast.to_frame``, row for row. Where NOAA has lost the run of an issue time, they are null.
+
+        ``parallel`` is the number of runs read at a time.
+        """
+        asks = asks if isinstance(asks, pl.DataFrame) else pl.DataFrame(asks)
+        lacks = {"location", "target_time"} - set(asks.columns)
+        if lacks:
+            raise ValueError(f"asks needs a column named {min(lacks)}")
+        place = asks["location"].to_numpy()
+        if len(place) and (place.dtype.kind not in "iu" or place.min() < 0 or place.max() >= len(self.points)):
+            raise ValueError(f"location must be a whole number from 0 to {len(self.points) - 1}, the position of a location in the model")
+        target = _times(asks["target_time"].to_list())
+        present = live.now()
+        issue = _times(asks["issue_time"].to_list()) if "issue_time" in asks.columns else [present] * len(target)
+        found: dict[datetime, datetime | None] = {}
+        with ThreadPoolExecutor(12) as pool:
+            distinct = sorted(set(issue))
+            for when, run in zip(distinct, pool.map(_run_or_none, distinct)):
+                found[when] = run
+        groups: dict[tuple, list[int]] = {}
+        for k, when in enumerate(issue):
+            if found[when] is not None:
+                _check(found[when], [target[k]])
+                groups.setdefault((found[when], pool_serving(self.pooled, when)), []).append(k)
+
+        def one(group: tuple[tuple, list[int]]) -> pl.DataFrame:
+            (run, first), rows = group
+            where = np.unique(place[rows])
+            times = sorted({target[k] for k in rows})
+            made = self._from(self._serve_as(first), issue[rows[0]], run, _check(run, times), times, where)
+            at = {t: i for i, t in enumerate(times)}
+            pick = np.array([at[target[k]] for k in rows]) * len(where) + np.searchsorted(where, place[rows])
+            return made.to_frame(quantiles, of_precipitation)[pick].drop("location", "issue_time", "target_time").with_columns(_row=pl.Series(rows))
+
+        # Models are read and carried to the locations one at a time, ahead of the runs that share them.
+        for first in {first for _, first in groups}:
+            self._serve_as(first)
+        with ThreadPoolExecutor(parallel) as pool:
+            parts = list(pool.map(one, sorted(groups.items(), key=lambda g: g[0][0])))
+        lost = len(issue) - sum(len(rows) for rows in groups.values())
+        if lost:
+            warnings.warn(f"NOAA holds no run for {lost} of {len(issue)} rows, whose forecasts are null", stacklevel=2)
+        out = asks.with_row_index("_row").with_columns(pl.col("_row").cast(pl.Int64), issue_time=pl.Series(issue, dtype=pl.Datetime("us")),
+                                                       target_time=pl.Series(target, dtype=pl.Datetime("us")))
+        if not parts:
+            return out.drop("_row")
+        return out.join(pl.concat(parts), on="_row", how="left", maintain_order="left").drop("_row")
 
     def history(self, start: datetime, end: datetime) -> pl.DataFrame:
         """Past conditions at each location for every hour from ``start`` through ``end``, in UTC.
@@ -221,12 +314,95 @@ class WeatherModel:
         ratio = pl.Series(self.correction.ratio).gather(out["location"])
         return out.with_columns(pl.col("temperature") + shift, pl.col("wind_speed") * ratio)
 
-    def _batch(self, run: datetime, lead: np.ndarray, windows: np.ndarray, blend: np.ndarray, vectors: np.ndarray) -> Batch:
+    # Which model serves an issue time ------------------------------------------------------------------------------
+
+    def _lead(self, issue: datetime, times: list[datetime]) -> tuple[datetime, np.ndarray]:
+        run = live.newest_run(issue)
+        return run, _check(run, times)
+
+    def _serve(self, issue: datetime) -> _Served:
+        return self._serve_as(pool_serving(self.pooled, issue))
+
+    def _serve_as(self, first: int | None) -> _Served:
+        """The model whose first season is ``first``, or the newest for None, carried to the locations and kept."""
+        with self._lock:
+            if first not in self._held:
+                self._held[first] = self._carry(first)
+            return self._held[first]
+
+    def _carry(self, first: int | None) -> _Served:
+        from .pool import past_model
+
+        pooled, points = self.pooled if first is None else past_model(self.config, first), self.points
+        if first == validate.BEFORE:
+            older = Sampler(points["latitude"].to_numpy(), points["longitude"].to_numpy())
+            points = points.with_columns(model_height=pl.Series(gefs.older_terrain(older).astype(float)))
+        ground = replace(Ground.of(points), bend=self.bend)
+        # A model from before 2021 has no layer of its own for places away from airports, and borrows the newest.
+        borrows = first is not None and not pooled.local
+        source = self.pooled if borrows else pooled
+        apart = self.apart if borrows or first is None else _apart(pooled, self.points, self.trait, self.index, self.given).coefficients
+        network = Network(ground, Normals.carry(pooled.climate, ground.sites, self.index), None)
+        for variable, fitted in pooled.fitted.items():
+            for which, offsets in fitted.offsets.items():
+                network.offsets[variable, which] = offsets.carry(ground.sites, self.index)
+        near = np.union1d(pooled.messenger.reach(ground.sites, ("gap_t", "gap_wind"), 16),
+                          pooled.compass.messenger.reach(ground.sites, direction.GAPS[:1], 16))
+        corrected = bool(np.any(self.correction.shift != 0) or np.any(self.correction.ratio != 1))
+        return _Served(pooled, points, apart, source.local, source.compass.apart, ground, network,
+                       pooled.compass.know(ground, self.index, None), near, borrows or (first is not None and corrected))
+
+    # One run ---------------------------------------------------------------------------------------------------------
+
+    def _from(self, served: _Served, issue: datetime, run: datetime, lead: np.ndarray, times: list[datetime],
+              where: np.ndarray | None = None) -> Forecast:
+        """The forecast from one run, at the locations ``where`` or at all of them."""
+        pooled, table, m, width = served.pooled, served.pooled.table, len(served.pooled.table), self.config.window
+        first, last = cases.BANDS[0][0], cases.BANDS[-1][1]
+        take = lambda name: np.concatenate([table[name].to_numpy(), served.points[name].to_numpy()])
+        sampler = Sampler(take("latitude"), take("longitude"))
+        steps = live.read_run(run, sampler, take("model_height"), live.steps_for(lead, width, run))
+        windows = cases.forecast_windows(steps, first, last, width)[lead - first]
+        batch = self._batch(run, lead, windows[:, :, m:])
+        if pooled.fitted["t"].blend is None:
+            learn.without_nbm(batch), direction.blank_nbm(batch)
+        else:
+            blend, vectors = self._blend(served, run, steps[:, :, :m], windows, lead, m)
+            batch.frame |= {name: blend[:, k].ravel() for k, name in enumerate(BLEND)}
+            batch.frame |= {"nbm_x": vectors[0].ravel(), "nbm_y": vectors[1].ravel()}
+            batch.frame["nbm_direction"] = np.where(np.isfinite(batch.frame["nbm_wind"]), direction.degrees(vectors.reshape(2, -1)), np.nan)
+        gap, turned = self._gaps(served, run, steps[:, :, :m])
+        sites = served.ground.sites
+        network = replace(served.network, state=self._carried(pooled, pooled.messenger, served.near, gap, sites))
+        known = replace(served.known, state=self._carried(pooled, pooled.compass.messenger, served.near, turned, sites))
+        chosen = np.arange(len(self.points)) if where is None else where
+        batch = batch[np.isin(batch.point, chosen)]
+        shape, out = (len(lead), len(chosen)), {}
+        for variable in learn.VARIABLES:
+            at, scale, levels = learn.answer(pooled, variable, batch, network)
+            if variable == "wet":
+                chance, given = 1 / (1 + np.exp(-at)), levels / 25.4
+                out[variable] = Total(amount.totals(chance, given).reshape(*shape, -1), chance.reshape(shape), given.reshape(*shape, -1))
+                continue
+            shaped = lambda at, wide, levels=levels, v=variable: learn.quantiles(v, at, wide, levels).reshape(*shape, -1)
+            if variable == "wind":
+                out["open"] = Distribution(shaped(at, scale))
+            if variable in served.apart and variable in served.local:
+                at, scale = served.local[variable].move(batch, sites.longitude, served.apart[variable], at, scale)
+            q = shaped(at, scale)
+            out[variable] = Distribution(q + self.correction.shift[chosen][None, :, None] if variable == "t"
+                                         else q * self.correction.ratio[chosen][None, :, None])
+        # A station's own record already holds what its place does to the wind.
+        compass = replace(pooled.compass, apart=served.setting)
+        for name, trait in (("open_direction", None), ("direction", self.trait)):
+            center, below = direction.answer(compass, batch, known, trait, self.index < 0)
+            out[name] = Bearing(center.reshape(shape), below.reshape(*shape, -1))
+        return Forecast(issue, run, times, out["t"], out["wind"], out["open"], out["direction"], out["open_direction"], out["wet"],
+                        cases.hours_since(issue) < pooled.until, served.place_saw_later)
+
+    def _batch(self, run: datetime, lead: np.ndarray, windows: np.ndarray) -> Batch:
         n = windows.shape[2]
         frame = {name: windows[:, k].ravel() for k, name in enumerate(FORECAST)}
-        frame |= {name: blend[:, k].ravel() for k, name in enumerate(BLEND)}
-        frame |= {"nbm_x": vectors[0].ravel(), "nbm_y": vectors[1].ravel()}
-        frame["nbm_direction"] = np.where(np.isfinite(frame["nbm_wind"]), direction.degrees(vectors.reshape(2, -1)), np.nan)
         frame["init"] = np.full(len(lead) * n, cases.hours_since(run), np.int32)
         frame["lead"] = np.repeat(lead, n).astype(np.int16)
         gone = [k for k in ("t", "speed", "rain") if not np.isfinite(frame[k]).all()]
@@ -236,43 +412,42 @@ class WeatherModel:
         point = np.tile(np.arange(n), len(lead))
         return Batch(frame, point, np.where(self.index >= 0, OWN, AWAY).astype(np.int8)[point], np.zeros(len(point), int))
 
-    def _blend(self, run: datetime, steps: np.ndarray, windows: np.ndarray, lead: np.ndarray, m: int,
-               sites: Sites) -> tuple[np.ndarray, np.ndarray]:
+    def _blend(self, served: _Served, run: datetime, steps: np.ndarray, windows: np.ndarray, lead: np.ndarray, m: int,
+               ) -> tuple[np.ndarray, np.ndarray]:
         """NBM at the locations, carried from the stations with bulletins, and its wind as ``(2, leads, locations)``."""
+        pooled, sites = served.pooled, served.ground.sites
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            at_stations, contrast, vectors = live.blend(run, self.pooled.table, steps, cases.BANDS[0][0], cases.BANDS[-1][1],
-                                               self.config.window)
+            at_stations, contrast, vectors = live.blend(run, pooled.table, steps, cases.BANDS[0][0], cases.BANDS[-1][1],
+                                                        self.config.window)
         at_stations = at_stations[lead - cases.BANDS[0][0]]
         columns = {name: at_stations[:, k] for k, name in enumerate(BLEND)} | {"lead": lead[:, None]}
-        excess = self.pooled.drift.excess(np.array([cases.hours_since(run)]), contrast[None])
+        excess = pooled.drift.excess(np.array([cases.hours_since(run)]), contrast[None])
         drift.settle(columns, np.zeros((len(lead), 1), int), excess)
         at_stations = np.stack([columns[name] for name in BLEND], axis=1)
-        held = self.pooled.bulletins
+        held = pooled.bulletins
         weights = [k.weights(sites)[0] for k in held.kriging]
         out = held.carry(at_stations, windows[:, :, :m], held.hidden(), (weights, windows[:, :, m:]))
         here = np.flatnonzero(self.index >= 0)
         own = at_stations[:, :, self.index[here]]
         out[:, :, here] = np.where(np.isfinite(own), own, out[:, :, here])
-        vectors, vanes = vectors[:, lead - cases.BANDS[0][0]], self.pooled.compass.vanes
+        vectors, vanes = vectors[:, lead - cases.BANDS[0][0]], pooled.compass.vanes
         turned = vanes.carry(vectors, windows[:, :, :m], vanes.kriging.leave_one_out()[0],
                              (vanes.kriging.weights(sites)[0], windows[:, :, m:]))
         own = vectors[:, :, self.index[here]]
         turned[:, :, here] = np.where(np.isfinite(own), own, turned[:, :, here])
         return out, turned
 
-    def _gaps(self, run: datetime, steps: np.ndarray, sites: Sites) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """The stations that bear on the locations, how far the latest reading at each stood from the forecast, and the same
-        for the wind as a vector."""
-        near = np.union1d(self.pooled.messenger.reach(sites, ("gap_t", "gap_wind"), 16),
-                          self.pooled.compass.messenger.reach(sites, direction.GAPS[:1], 16))
-        read = live.readings(self.pooled.table, near, run + timedelta(hours=4), 3)
+    def _gaps(self, served: _Served, run: datetime, steps: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """How far the latest reading at each station that bears on the locations stood from the forecast, and the same for
+        the wind as a vector."""
+        read = live.readings(served.pooled.table, served.near, run + timedelta(hours=4), 3)
         turned = cases.vector_gap(steps, cases.hourly_vectors(read[:, 1], read[:, 2]))
-        return near, np.stack(cases.gap_of(steps, read)), turned
+        return np.stack(cases.gap_of(steps, read)), turned
 
-    def _carried(self, messenger: learn.Messenger, near: np.ndarray, gap: np.ndarray, sites: Sites) -> learn.State:
+    def _carried(self, pooled: Pooled, messenger: learn.Messenger, near: np.ndarray, gap: np.ndarray, sites: Sites) -> learn.State:
         """``(2, stations)`` gaps at the stations read, carried to the locations. With too few of them there are none."""
-        state = np.full((1, len(self.pooled.table), len(gap)), np.nan)
+        state = np.full((1, len(pooled.table), len(gap)), np.nan)
         state[0] = gap.T
         heard = near[np.isfinite(gap[:, near]).any(0)]
         heard = heard[np.isin(heard, messenger.stations)]
@@ -280,15 +455,6 @@ class WeatherModel:
             return learn.State(np.zeros((2, 1, len(self.points), len(gap)), np.float32), messenger.names)
         index = np.where(np.isin(self.index, heard), self.index, -1)
         return messenger.only(heard).carry(state, sites, index)
-
-    def _network(self, ground: Ground, near: np.ndarray, gap: np.ndarray) -> Network:
-        pooled = self.pooled
-        made = Network(ground, Normals.carry(pooled.climate, ground.sites, self.index),
-                       self._carried(pooled.messenger, near, gap, ground.sites))
-        for variable, fitted in pooled.fitted.items():
-            for which, offsets in fitted.offsets.items():
-                made.offsets[variable, which] = offsets.carry(ground.sites, self.index)
-        return made
 
     def save(self, path: str | Path) -> None:
         """Write the model to one file."""
@@ -300,6 +466,36 @@ class WeatherModel:
         if not isinstance(out, cls):
             raise TypeError(f"{path} holds a {type(out).__name__}, not a WeatherModel")
         return out
+
+
+def pool_serving(pooled: Pooled, issue: datetime) -> int | None:
+    from .pool import serving
+
+    return serving(pooled.until, issue)
+
+
+def _run_or_none(issue: datetime) -> datetime | None:
+    """The newest run a caller has at ``issue``, or None where NOAA has lost it."""
+    try:
+        return live.newest_run(issue)
+    except LookupError:
+        return None
+
+
+def _times(given) -> list[datetime]:
+    return [_utc(t) for t in (given if np.iterable(given) else [given])]
+
+
+def _check(run: datetime, times: list[datetime]) -> np.ndarray:
+    """The lead of each time in hours, once every one is known to lie on the hour and within reach of ``run``."""
+    lead = np.array([(t - run) / timedelta(hours=1) for t in times])
+    first, last = cases.BANDS[0][0], cases.BANDS[-1][1]
+    wrong = [t for t, h in zip(times, lead) if not first <= h <= last or h != int(h)]
+    if wrong:
+        begin, end = run + timedelta(hours=first), run + timedelta(hours=last)
+        raise ValueError(f"can't forecast {wrong[0]:%Y-%m-%d %H:%M} from the run of {run:%Y-%m-%d %H}Z. A window must "
+                         f"start on the hour from {begin:%Y-%m-%d %H}:00 to {end:%Y-%m-%d %H}:00 UTC.")
+    return lead.astype(int)
 
 
 def _utc(when) -> datetime:
@@ -397,4 +593,5 @@ def train_weather_model(locations, features=None, *, observations=None, config: 
         effects.append(more)
     report = replace(scored, stations=near, notes=scored.notes + tuned.notes + correction.notes, tuning=tuned.checks,
                      features=pl.concat([e for e in effects if e.height] or [pl.DataFrame()]))
-    return WeatherModel(pooled, points, index, correction, report, config, tuned.coefficients, bend(config, Sites.of(points)), trait)
+    return WeatherModel(pooled, points, index, correction, report, config, tuned.coefficients, bend(config, Sites.of(points)), trait,
+                        None if callable(features) else features)

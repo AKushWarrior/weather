@@ -28,14 +28,42 @@ def now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+#: The days whose midnight run NOAA made over again with the model of 2020, and those it made with the model of 2012.
+_AGAIN = datetime(2000, 1, 1), datetime(2019, 12, 31)
+_OLDER = datetime(1984, 12, 2), datetime(2020, 9, 23)
+
+
+def _source(run: datetime) -> str:
+    """The archive that holds a run: ``operational``, ``reforecast``, or ``older``."""
+    return "operational" if run >= _FIRST else "reforecast" if _AGAIN[0] <= run < _AGAIN[1] + timedelta(days=1) else "older"
+
+
+def is_older(issue: datetime) -> bool:
+    """Whether a forecast issued at ``issue`` comes from the older reforecast."""
+    return _source(issue - store.ISSUE_DELAY) == "older"
+
+
 def newest_run(issue: datetime, last_step: int = int(gefs.STEPS[-1])) -> datetime:
-    """The newest GEFS run a caller has at ``issue``. A run that lacks ``last_step`` is passed over for the one before."""
+    """The newest GEFS run a caller has at ``issue``. A run that lacks ``last_step`` is passed over for the one before.
+
+    Before September 24, 2020, it is the newest midnight run of a reforecast, as if NOAA had run that model then.
+    """
     ready = issue - store.ISSUE_DELAY
+    kind = _source(ready)
+    if kind != "operational":
+        midnight = ready.replace(hour=0, minute=0, second=0, microsecond=0)
+        if midnight < _OLDER[0]:
+            raise ValueError(f"no archive holds a run for an issue_time of {issue:%Y-%m-%d %H:%M}. The first is for "
+                             f"{_OLDER[0] + store.ISSUE_DELAY:%Y-%m-%d %H:%M}.")
+        for days in range(5):
+            run = midnight - timedelta(days=days)
+            if kind == "older" or _source(run) != kind or gefs.holds_reforecast(run):
+                return run
+        raise LookupError(f"NOAA holds no complete reforecast from the 5 days before {issue:%Y-%m-%d %H:%M} UTC")
     run = ready.replace(hour=ready.hour // 6 * 6, minute=0, second=0, microsecond=0)
     for _ in range(5):
         if run < _FIRST:
-            raise ValueError(f"no run of {gefs.VERSION} was available at {issue:%Y-%m-%d %H:%M}. The first began "
-                             f"{_FIRST:%Y-%m-%d}.")
+            break
         try:
             net.get(gefs.operational_url(run, last_step, "gespr") + ".idx")
             return run
@@ -57,6 +85,17 @@ def steps_for(leads: np.ndarray, width: int, run: datetime) -> list[int]:
         high = min([s for s in slow if s >= high], default=slow[-1])
         wanted |= {int(s) for s in gefs.STEPS if low - 3 <= s <= high}
     return sorted(wanted)
+
+
+def read_run(run: datetime, sampler: Sampler, height: np.ndarray, steps: list[int]) -> np.ndarray:
+    """``(gefs.STEPS, gefs.NAMES, points)`` in US units. ``height`` is the ground of the model at each point."""
+    kind = _source(run)
+    if kind == "older":
+        return cases.to_us(gefs.older(run, sampler, height, latest=max(steps)))
+    if kind == "reforecast":
+        return cases.to_us(gefs.reforecast(run, sampler, height, steps=steps, parallel=5))
+    check_version(run, sampler, height)
+    return cases.to_us(gefs.operational(run, sampler, steps))
 
 
 def check_version(run: datetime, sampler: Sampler, trained: np.ndarray) -> None:

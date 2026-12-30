@@ -19,6 +19,8 @@ image = (
 )
 ROOT = "/store"
 MOUNT = {ROOT: volume}
+#: The layers for places away from airports, beside the fits they were learned on.
+LAYERS = "layers.pickle"
 
 
 @app.function(image=image, volumes=MOUNT, cpu=4, memory=16384, timeout=3600, max_containers=60)
@@ -54,7 +56,7 @@ def cases(only: str = ""):
         print(build.remote("bulletins", 0), flush=True)
     asks = [("tally", y) for y in store.YEARS]
     asks += [(k, y) for k in ("operational", "contrasts") for y in range(2020, 2027)] + [("reforecast", y) for y in range(2000, 2020)]
-    asks += [(k, y) for k in store.PLACE_SETS for y in range(2020, 2027)]
+    asks += [("older", y) for y in range(1999, 2021)] + [(k, y) for k in store.PLACE_SETS for y in range(2020, 2027)]
     asks = [a for a in asks if only in ("", a[0])]
     for done in build.starmap(asks, return_exceptions=True, order_outputs=False):
         print(done, flush=True)
@@ -68,6 +70,7 @@ def directions(only: str = ""):
     if only in ("", "vanes"):
         print(build.remote("vanes", 0), flush=True)
     asks = [("operational_direction", y) for y in range(2020, 2027)] + [("reforecast_direction", y) for y in range(2000, 2020)]
+    asks += [("older_direction", y) for y in range(1999, 2021)]
     asks += [("direction_tally", y) for y in store.YEARS] + [(f"{k}_direction", y) for k in store.PLACE_SETS for y in range(2020, 2027)]
     asks = [a for a in asks if only in ("", a[0])]
     for done in build.starmap(asks, return_exceptions=True, order_outputs=False):
@@ -103,6 +106,42 @@ def fold(name: str, first: int, last: int, variable: str, share: float, changes:
     return first, variable, time.time() - start
 
 
+@app.function(image=image, volumes=MOUNT, cpu=16, memory=65536, timeout=2 * 3600)
+def edition(name: str, first: int, variable: str, hide: bool):
+    import pickle
+    import time
+    from pathlib import Path
+
+    from weather import validate
+    from weather.config import TrainConfig
+
+    volume.reload()
+    start = time.time()
+
+    def log(*said):
+        print(f"[{time.time() - start:6.0f} s] {name} {first}:", *said, flush=True)
+
+    made, sums = validate.edition(ROOT, TrainConfig(threads=16), first, variable, hide, log)
+    folder = Path(ROOT) / "runs" / name / "parts"
+    folder.mkdir(parents=True, exist_ok=True)
+    sums.write_parquet(folder / f"{first}_{variable}.parquet")
+    (folder / f"{first}_{variable}.pickle").write_bytes(pickle.dumps(made))
+    volume.commit()
+    return first, variable, time.time() - start
+
+
+@app.local_entrypoint()
+def editions(name: str = "editions", only: str = "", variables: str = "t,wind,wet,direction", hide: bool = False):
+    """The models for issue times before July 2021. ``only`` names some by the first season they serve, and ``hide`` leaves
+    stations out, to score places the models never saw."""
+    from weather import validate
+
+    asks = [(name, y, v, hide) for y in (*validate.EDITIONS, validate.BEFORE) if not only or str(y) in only.split(",")
+            for v in variables.split(",")]
+    for done in edition.starmap(asks, return_exceptions=True, order_outputs=False):
+        print(done, flush=True)
+
+
 @app.function(image=image, volumes=MOUNT, cpu=2, memory=16384, timeout=1800)
 def gather(name: str, first: int):
     """One model and one table of sums from the variables' own. Everything but ``fitted`` is the same in each."""
@@ -132,7 +171,7 @@ def score(name: str, seasons: str = "2021,2022,2023", variables: str = "t,wind,w
     asks = [(name, y, y, v, share, json.loads(changes)) for y in years for v in variables.split(",")]
     for done in fold.starmap(asks, return_exceptions=True, order_outputs=False):
         print(done, flush=True)
-    if {"t", "wind", "wet"} <= set(variables.split(",")):
+    if {"t", "wind", "wet"} & set(variables.split(",")):  # the others' parts may be there from an earlier run
         for done in gather.starmap([(name, y) for y in years], return_exceptions=True):
             print(done, flush=True)
 
@@ -288,6 +327,8 @@ def whole(name: str, variable: str):
     path = Path(ROOT) / "runs" / name / f"{variable}.pickle"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(pickle.dumps(pooled))
+    if variable != "wet":
+        path.with_name(LAYERS).unlink(missing_ok=True)
     volume.commit()
     return variable, time.time() - start
 
@@ -312,8 +353,15 @@ def finish(name: str, development: str, final: str, turning: str):
         pooled.fitted |= part.fitted
     pooled.compass = pickle.loads((runs / name / "direction.pickle").read_bytes())
     log = lambda *said: print(*said, flush=True)
-    validate.add_local(ROOT, pooled, TrainConfig(threads=16), log=log)
-    validate.add_local_direction(ROOT, pooled.compass, TrainConfig(threads=16), log=log)
+    # The layers take half an hour and don't read the fit of precipitation. ``whole`` removes them when what they do read changes.
+    layers = runs / name / LAYERS
+    if layers.exists():
+        pooled.local, pooled.taught, pooled.compass.apart = pickle.loads(layers.read_bytes())
+    else:
+        validate.add_local(ROOT, pooled, TrainConfig(threads=16), log=log)
+        validate.add_local_direction(ROOT, pooled.compass, TrainConfig(threads=16), log=log)
+        layers.write_bytes(pickle.dumps((pooled.local, pooled.taught, pooled.compass.apart)))
+        volume.commit()
 
     def read(end: str) -> dict[str, pl.DataFrame]:
         held = {}
@@ -324,11 +372,69 @@ def finish(name: str, development: str, final: str, turning: str):
         return held
 
     made = pool.finish(pooled, read(""), read("_local"), Path(ROOT))
+    pooled.until = validate.taught_until(ROOT)
     path = Path(ROOT) / "release" / pool.FITTED
     files.save(path, made)
     volume.commit()
     return {"file": path.name, "megabytes": path.stat().st_size / 1e6, "stages": pooled.stage, "bands": pooled.nbm_bands,
             "local": sorted(pooled.local), "direction at a place": pooled.compass.apart is not None}
+
+
+@app.function(image=image, volumes=MOUNT, cpu=4, memory=65536, timeout=3600)
+def past(first: int, development: str, final: str, turning: str, editions: str):
+    """Write the file that serves historical forecasts from July of ``first``, from fits that ``score`` or ``editions`` made."""
+    import pickle
+    from pathlib import Path
+
+    import numpy as np
+    import polars as pl
+
+    from weather import files, local, pool, tune, validate
+    from weather.place import Sites
+
+    volume.reload()
+    root = Path(ROOT)
+    read = lambda *names: pickle.loads(root.joinpath("runs", *names).read_bytes())
+    if first in (*pool.DEVELOPMENT, *pool.FINAL):
+        scored = first in pool.FINAL
+        run, turned = (final, final) if scored else (development, turning or development)
+        pooled = read(run, f"{first}.pickle")
+        pooled.compass = read(turned, "parts", f"{first}_direction.pickle")
+        pooled.compass.apart = read(turned, "parts", f"{first}_direction_local.pickle")
+        pooled.local = read(run, f"{first}_local.pickle")
+        with np.load(root / "runs" / run / f"{first}_lessons.npz") as held:
+            sites = Sites(*(held[f"site_{f}"] for f in Sites.__dataclass_fields__))
+            lessons = {v: local.Lessons(**{f: held[f"{v}_train_{f}"] for f in local.Lessons.__dataclass_fields__}) for v in pooled.local}
+            pooled.taught = tune.Taught(sites, held["trait"], held["network"], lessons)
+        pool.attach_carriers(pooled, root)
+        newest = files.load(root / "release" / pool.FITTED)[0]
+        pooled.stage, pooled.nbm_bands = newest.stage, newest.nbm_bands
+    else:
+        parts = [read(editions, "parts", f"{first}_{v}.pickle") for v in ("t", "wind", "wet")]
+        pooled = parts[0]
+        for part in parts[1:]:
+            pooled.fitted |= part.fitted
+        pooled.compass = read(editions, "parts", f"{first}_direction.pickle")
+        # These have no NBM to lean on, so their stages are chosen on their own scores, one choice for all of them.
+        made = [root / "runs" / editions / "parts" / f"{y}_{v}.parquet" for y in validate.EDITIONS for v in ("t", "wind", "wet", "direction")]
+        pooled.stage, _ = validate.choose(pl.concat([pl.read_parquet(p) for p in made], how="diagonal_relaxed"))
+        pooled.nbm_bands = {v: () for v in pooled.stage}
+    pooled.compass.stage, pooled.compass.nbm_bands = pooled.stage["direction"], pooled.nbm_bands["direction"]
+    pooled.until = validate.season_start(first) if first in (*pool.DEVELOPMENT, *pool.FINAL) else validate.spans(first)[0][1]
+    path = root / "release" / f"past-{first}-1.npz"
+    files.save(path, pooled)
+    volume.commit()
+    return {"file": path.name, "megabytes": path.stat().st_size / 1e6, "stages": pooled.stage}
+
+
+@app.local_entrypoint()
+def pasts(development: str, final: str, turning: str = "", editions: str = "editions", only: str = ""):
+    """The files for historical forecasts. They take their stages from the file that ``release`` writes, so run that first."""
+    from weather import pool, validate
+
+    asks = [(y, development, final, turning, editions) for y in (*pool.PAST, validate.BEFORE) if not only or str(y) in only.split(",")]
+    for done in past.starmap(asks, return_exceptions=True, order_outputs=False):
+        print(done, flush=True)
 
 
 @app.local_entrypoint()

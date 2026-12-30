@@ -4,7 +4,7 @@ Each stage starts from the one before it:
 
 1. ``parent``: a base of the station's own climate, plus GEFS and NBM weighted by lead time.
 2. ``place``: each station's persistent error and its latest reading, carried to points between.
-3. ``trees``: what is left after that, by the state of the air and the ground.
+3. ``trees``: what is left after that, by the state of the air and the ground. ``amount`` says how much rain falls when some does.
 4. ``shape``: the distribution of what is left after everything.
 
 Half of the training cases are read as if their station were not in the network, with everything about the place
@@ -22,6 +22,7 @@ import polars as pl
 from scipy.optimize import minimize_scalar
 
 from . import cases, climate, dist, parent, terrain, urma
+from .amount import Amount
 from .cases import BANDS
 from .climate import Climate
 from .config import TrainConfig
@@ -191,6 +192,14 @@ def read_by_mode(batch: Batch) -> Batch:
     for near, far in zip(cases.BLEND, cases.FAR):
         f[near.replace("nbm", "own")] = f[near]
         f[near] = np.where(batch.mode == AWAY, f.pop(far), f[near])
+    return batch
+
+
+def without_nbm(batch: Batch) -> Batch:
+    """The same for runs that no NBM went with, as before September 2020: its columns are there and empty."""
+    empty = np.full(len(batch), np.nan, np.float32)
+    for name in cases.BLEND:
+        batch.frame[name] = batch.frame[name.replace("nbm", "own")] = empty
     return batch
 
 
@@ -438,9 +447,10 @@ class Fitted:
 
     variable: str
     gefs: Parent
-    blend: Parent
-    nbm: Parent
-    bulletin: Parent
+    #: These three read NBM. They are None in a model learned from the years before it was archived.
+    blend: Parent | None
+    nbm: Parent | None
+    bulletin: Parent | None
     placed: dict[str, Parent]  # stage 2, over ``gefs`` and over ``blend``
     offsets: dict[str, Offsets]
     trees: lgb.Booster | None = None
@@ -448,6 +458,8 @@ class Fitted:
     #: The share of the trees' correction to the location that is kept in each lead band.
     kept: np.ndarray = field(default_factory=lambda: np.ones(len(BANDS)))
     shape: Shape | None = None
+    #: How much falls when some does. Only the chance of precipitation has it.
+    amount: Amount | None = None
 
 
 def subset(n: int, most: int, rng: np.random.Generator) -> np.ndarray:
@@ -536,7 +548,8 @@ def _pulled(variable: str, read: Terms, y: np.ndarray, late: np.ndarray, prior: 
 def fit_parents(variable: str, past: Batch | None, recent: Batch, late: np.ndarray, network: Network,
                 config: TrainConfig) -> Fitted:
     """Stages 1 and 2. ``past`` holds reforecast cases and ``recent`` operational ones, and ``late`` marks the last
-    season of ``recent``. The offsets are added to ``network``."""
+    season of ``recent``. The offsets are added to ``network``. Where ``recent`` holds no NBM, the parents that read it are
+    None."""
     rng = np.random.default_rng(config.seed)
     y = target(recent, variable)
     good = np.flatnonzero(np.isfinite(y))
@@ -555,20 +568,24 @@ def fit_parents(variable: str, past: Batch | None, recent: Batch, late: np.ndarr
         gefs = _pulled(variable, read, y[rows], late[rows], old)
     else:
         gefs = parent.fit(variable, read, y[rows], _evenly(read.lead))
+    blend = nbm = bulletin = None
     both = np.flatnonzero(np.isfinite(y) & has_nbm(recent, variable))
-    both = both[subset(len(both), config.parent_cases, rng)]
-    part = recent[both]
-    blend = _pulled(variable, terms(part, normals, ground, variable, "blend"), y[both], late[both], gefs)
-    read = terms(part, normals, ground, variable, "nbm")
-    nbm = parent.fit(variable, read, y[both], _evenly(read.lead))
-    own = np.flatnonzero(np.isfinite(y) & has_nbm(recent, variable, "own"))
-    own = own[subset(len(own), config.parent_cases, rng)]
-    read = terms(recent[own], normals, ground, variable, "bulletin")
-    bulletin = parent.fit(variable, read, y[own], _evenly(read.lead))
+    if len(both):
+        both = both[subset(len(both), config.parent_cases, rng)]
+        part = recent[both]
+        blend = _pulled(variable, terms(part, normals, ground, variable, "blend"), y[both], late[both], gefs)
+        read = terms(part, normals, ground, variable, "nbm")
+        nbm = parent.fit(variable, read, y[both], _evenly(read.lead))
+        own = np.flatnonzero(np.isfinite(y) & has_nbm(recent, variable, "own"))
+        own = own[subset(len(own), config.parent_cases, rng)]
+        read = terms(recent[own], normals, ground, variable, "bulletin")
+        bulletin = parent.fit(variable, read, y[own], _evenly(read.lead))
     out = Fitted(variable, gefs, blend, nbm, bulletin, {}, {})
 
     index = np.arange(len(ground.sites))
     for which, fitted in (("gefs", gefs), ("blend", blend)):
+        if fitted is None:
+            continue
         rows = good if which == "gefs" else np.flatnonzero(np.isfinite(y) & has_nbm(recent, variable))
         pieces = []
         for block, truth, by, keep in ((recent, y, fitted, rows), (past, None, old, None)):
@@ -669,6 +686,10 @@ def fit_trees(fitted: Fitted, batch: Batch, late: np.ndarray, network: Network, 
     log(f"{variable}: {count} trees, kept by lead {np.round(fitted.kept, 2).tolist()}")
     fitted.trees = grow(np.arange(len(rows)), None, count)
     if variable == "wet":
+        some = np.flatnonzero(y == 1)
+        part = batch[some]
+        fitted.amount = Amount.fit(part.frame["y_rain"], x[some], part.frame, where[some], day_of_year(part.middle),
+                                   band(part.frame["lead"]), late[some], settings, config.most_trees, config.seed, log)
         return
     # The scale trees learn from errors of trees that did not see the case: each half of training forecasts the other.
     away = np.empty(len(rows))
@@ -732,19 +753,24 @@ def grown(fitted: Fitted, batch: Batch, network: Network) -> dict[str, np.ndarra
     second = place(fitted, batch, network)
     n = len(batch)
     where, scale = second["location"].copy(), second["scale"].copy()
+    first, amount = np.full((2, n), np.nan)
     for at in range(0, n, 500_000):
         cut = slice(at, at + 500_000)
         x = features(batch[cut], network, fitted.variable, second["offset"][cut], second["offset_sd"][cut],
                      second["location"][cut], second["scale"][cut])
         moved = fitted.trees.predict(x, raw_score=True) * fitted.kept[band(batch.frame["lead"][cut])]
         if fitted.variable == "wet":
+            if fitted.amount is not None:
+                first[cut] = fitted.amount.start(batch[cut].frame, second["location"][cut], day_of_year(batch[cut].middle))
+                amount[cut] = fitted.amount.grown(first[cut], x, band(batch.frame["lead"][cut]))
             where[cut] += moved
             continue
         where[cut] += scale[cut] * moved
         if fitted.variable == "wind":
             where[cut] = np.maximum(where[cut], -scale[cut])
         scale[cut] *= np.exp(np.clip(fitted.scale_trees.predict(x), -3, 3))
-    return {"location": where, "scale": scale, "second": second["location"], "second_scale": second["scale"]}
+    return {"location": where, "scale": scale, "second": second["location"], "second_scale": second["scale"],
+            "amount_first": np.exp(first), "amount": np.exp(amount)}
 
 
 @dataclass
@@ -769,6 +795,9 @@ class Pooled:
     nbm_bands: dict[str, tuple[int, ...]] = field(default_factory=dict)
     #: The model of wind direction (``direction.Compass``).
     compass: object = None
+    #: No reading from this hour or later was learned from, in hours since 1970. The layer for places away from airports has
+    #: its own hour, and has none where it comes from another model.
+    until: int = 0
 
     def network(self, ground: Ground, index: np.ndarray, state: np.ndarray) -> Network:
         """What the stations know, carried to new points. ``state`` is ``(runs, stations, STATE)`` over ``table``."""
@@ -805,8 +834,19 @@ def train(table: pl.DataFrame, stations: np.ndarray, past: Batch | None, recent:
     return Pooled(table, fitted_climate, messenger, fitted, VERSION), network
 
 
+def amounts(pooled: Pooled, batch: Batch, network: Network, made: dict[str, np.ndarray] | None = None) -> np.ndarray:
+    """``(cases, LEVELS)``: how much falls when some does, in mm. ``made`` is what ``grown`` gave for the chance of it."""
+    fitted, b = pooled.fitted["wet"], band(batch.frame["lead"])
+    if pooled.stage.get("rain", "stage_3") == "stage_1":
+        start = fitted.amount.start(batch.frame, place(fitted, batch, network)["location"], day_of_year(batch.middle))
+        return fitted.amount.first.at(np.exp(start), b)
+    made = grown(fitted, batch, network) if made is None else made
+    return fitted.amount.scatter.at(made["amount"], b)
+
+
 def answer(pooled: Pooled, variable: str, batch: Batch, network: Network) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """The forecast to give a caller: location, scale, and ``(cases, LEVELS)`` probabilities for its shape."""
+    """The forecast to give a caller: location, scale, and ``(cases, LEVELS)`` probabilities for its shape. For the chance of
+    precipitation, the last is how much falls when some does, in mm at ``dist.LEVELS``."""
     fitted, stage = pooled.fitted[variable], pooled.stage.get(variable, "stage_4")
     reach, b = has_nbm(batch, variable), band(batch.frame["lead"])
     where, scale = np.empty(len(batch)), np.empty(len(batch))
@@ -825,6 +865,8 @@ def answer(pooled: Pooled, variable: str, batch: Batch, network: Network) -> tup
             where, scale = made["location"].astype(float), made["scale"].astype(float)
         if stage == "stage_4" and variable != "wet":
             levels = fitted.shape.levels(variable, where, scale, batch.frame["lead"], batch.mode)
+    if variable == "wet":
+        levels = amounts(pooled, batch, network, made if stage in ("stage_3", "stage_4") else None)
     rows = np.flatnonzero(np.isin(b, pooled.nbm_bands.get(variable, ())) & reach)
     if len(rows):
         read = terms(batch[rows], network.normals, network.ground, variable, "nbm")
