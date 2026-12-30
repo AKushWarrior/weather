@@ -42,8 +42,8 @@ The first call downloads the shared model and a relief map of the country (97 MB
 keep them elsewhere, set the `WEATHER_CACHE` environment variable. Other parts come when you first use them: 17 MB for a
 forecast of the next two days, 14 to 46 MB for a forecast from a past date, and 39 MB for past weather.
 
-The files that the first call downloads aren't published yet, and until they are, it stops with an error. The
-[guide to training](docs/training.md) shows how to build them yourself.
+These files come from the [`store-1` release](https://github.com/AKushWarrior/weather/releases/tag/store-1). To build them
+yourself, follow the [guide to training](docs/training.md).
 
 ## Forecast your places
 
