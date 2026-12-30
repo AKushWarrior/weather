@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from weather import cases, gefs, live, model, pool, store, validate
+from weather.grid import Sampler
 
 
 def day(*when) -> datetime:
@@ -78,3 +79,17 @@ def test_steps_read_cover_the_windows_asked_for():
         steps = live.steps_for(np.array([30, 200]), 3, run)
         assert {3, 6, 9, 12} <= set(steps) <= set(gefs.STEPS.tolist())
         assert min(abs(np.array(steps) - 31.5)) <= 1.5 and min(abs(np.array(steps) - 201.5)) <= 3
+
+
+def test_a_run_without_its_first_cloud_message_is_read(monkeypatch):
+    def fields(init, member, variable, steps, level=""):
+        if variable == "tcdc_eatm" and 6 in steps:
+            raise gefs.net.NotFound("no message matches")
+        for step in steps:
+            yield step, np.full((721, 1440), {"tmp_2m": 280.0, "pres_msl": 101_000.0, "spfh_2m": 0.005}.get(variable, float(step)))
+
+    monkeypatch.setattr(gefs, "_reforecast_fields", fields)
+    out = gefs.reforecast(datetime(2019, 11, 4), Sampler(np.array([40.0]), np.array([-100.0])), np.array([300.0], np.float32))
+    cloud = out[:, gefs.NAMES.index("cloud"), 0]
+    np.testing.assert_allclose(cloud[:4], 12)
+    assert np.isfinite(out).all()

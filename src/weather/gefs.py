@@ -189,8 +189,15 @@ def reforecast(init: datetime, sampler: Sampler, height: np.ndarray, members: tu
                 rh[place[step]] = _humidity(sampler.at(f), t[place[step]], height)
             for step, f in _reforecast_fields(init, member, "pres_msl", slow):
                 p[place[step]], px[place[step]], py[place[step]] = (x / 100 for x in sampler.around(f))
-            for step, f in _reforecast_fields(init, member, "tcdc_eatm", [s for s in slow if s != SLOW[0]]):
+            six, *later = [s for s in slow if s != SLOW[0]]
+            for step, f in _reforecast_fields(init, member, "tcdc_eatm", later):
                 cloud[place[step]] = sampler.at(f)
+            try:
+                for step, f in _reforecast_fields(init, member, "tcdc_eatm", [six]):
+                    cloud[place[step]] = sampler.at(f)
+            except net.NotFound:
+                # At least three runs of late 2019 lack the cloud of their first 6 hours. The next 6 hours stand in for it.
+                cloud[place[six]] = cloud[place[later[0]]]
             for step, f in _reforecast_fields(init, member, "apcp_sfc", every):
                 rain[place[step]] = sampler.at(f)
         except net.NotFound:
