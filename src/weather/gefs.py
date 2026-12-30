@@ -149,29 +149,60 @@ def _humidity(q: np.ndarray, t: np.ndarray, height: np.ndarray) -> np.ndarray:
     return np.clip(100 * vapor / saturated, 0, 100)
 
 
-def reforecast(init: datetime, sampler: Sampler, height: np.ndarray, members: tuple[str, ...] = _MEMBERS) -> np.ndarray:
-    """One reforecast run as ``(steps, channels, points)``. ``height`` is ``terrain(sampler)``."""
+#: The fewest members of a run to go on with.
+_LEAST_MEMBERS = 3
+
+
+def holds_reforecast(init: datetime) -> bool:
+    """Whether the archive holds enough members of a run. It has lost most of three runs in late 2019."""
+
+    def held(member: str) -> bool:
+        try:
+            net.get(_reforecast_url(init, member, "tmp_2m", late=False) + ".idx")
+            return True
+        except net.NotFound:
+            return False
+
+    with ThreadPoolExecutor(len(_MEMBERS)) as pool:
+        return sum(pool.map(held, _MEMBERS)) >= _LEAST_MEMBERS
+
+
+def reforecast(init: datetime, sampler: Sampler, height: np.ndarray, members: tuple[str, ...] = _MEMBERS, steps=None,
+               parallel: int = 1) -> np.ndarray:
+    """One reforecast run as ``(steps, channels, points)``. ``height`` is ``terrain(sampler)``. With ``steps``, only those are
+    read and the rest are NaN, as for ``operational``. ``parallel`` is the number of members read at a time."""
     place = {s: i for i, s in enumerate(STEPS.tolist())}
-    n, m, points = len(STEPS), len(members), len(height)
-    t, dx, dy, u, v, rh, p, px, py, cloud, rain = np.full((11, m, n, points), np.nan, dtype=np.float32)
-    for k, member in enumerate(members):
-        for step, f in _reforecast_fields(init, member, "tmp_2m", STEPS.tolist()):
-            t[k, place[step]], dx[k, place[step]], dy[k, place[step]] = sampler.around(f)
-        t[k] -= 273.15
-        for step, f in _reforecast_fields(init, member, "ugrd_hgt", STEPS.tolist(), ":10 m above ground"):
-            u[k, place[step]] = sampler.at(f)
-        for step, f in _reforecast_fields(init, member, "vgrd_hgt", STEPS.tolist(), ":10 m above ground"):
-            v[k, place[step]] = sampler.at(f)
-        for step, f in _reforecast_fields(init, member, "spfh_2m", SLOW):
-            i = place[step]
-            rh[k, i] = _humidity(sampler.at(f), t[k, i], height)
-        for step, f in _reforecast_fields(init, member, "pres_msl", SLOW):
-            i = place[step]
-            p[k, i], px[k, i], py[k, i] = (x / 100 for x in sampler.around(f))
-        for step, f in _reforecast_fields(init, member, "tcdc_eatm", SLOW[1:]):
-            cloud[k, place[step]] = sampler.at(f)
-        for step, f in _reforecast_fields(init, member, "apcp_sfc", STEPS.tolist()):
-            rain[k, place[step]] = sampler.at(f)
+    every, slow = ([s for s in held if steps is None or s in set(steps)] for held in (STEPS.tolist(), SLOW))
+    n, points = len(STEPS), len(height)
+
+    def one(member: str) -> np.ndarray | None:
+        t, dx, dy, u, v, rh, p, px, py, cloud, rain = out = np.full((11, n, points), np.nan, dtype=np.float32)
+        try:
+            for step, f in _reforecast_fields(init, member, "tmp_2m", every):
+                t[place[step]], dx[place[step]], dy[place[step]] = sampler.around(f)
+            t -= 273.15
+            for step, f in _reforecast_fields(init, member, "ugrd_hgt", every, ":10 m above ground"):
+                u[place[step]] = sampler.at(f)
+            for step, f in _reforecast_fields(init, member, "vgrd_hgt", every, ":10 m above ground"):
+                v[place[step]] = sampler.at(f)
+            for step, f in _reforecast_fields(init, member, "spfh_2m", slow):
+                rh[place[step]] = _humidity(sampler.at(f), t[place[step]], height)
+            for step, f in _reforecast_fields(init, member, "pres_msl", slow):
+                p[place[step]], px[place[step]], py[place[step]] = (x / 100 for x in sampler.around(f))
+            for step, f in _reforecast_fields(init, member, "tcdc_eatm", [s for s in slow if s != SLOW[0]]):
+                cloud[place[step]] = sampler.at(f)
+            for step, f in _reforecast_fields(init, member, "apcp_sfc", every):
+                rain[place[step]] = sampler.at(f)
+        except net.NotFound:
+            return None
+        return out
+
+    with ThreadPoolExecutor(parallel) as pool:
+        held = [made for made in pool.map(one, members) if made is not None]
+    # The archive has lost a file of one member in about one run of 300. The rest still make an ensemble.
+    if len(held) < min(len(members), _LEAST_MEMBERS):
+        raise net.NotFound(f"the reforecast of {init:%Y-%m-%d} is missing files of {len(members) - len(held)} of {len(members)} members")
+    t, dx, dy, u, v, rh, p, px, py, cloud, rain = np.stack(held, axis=1)
     sixes = rain.std(0, ddof=1)
     rain = np.stack([_buckets(r) for r in rain])
     rms = np.sqrt((u**2 + v**2).mean(0))
@@ -191,6 +222,87 @@ def _assemble(**channels: np.ndarray) -> np.ndarray:
     _hold_six(out, "cloud")
     _hold_six(out, "rain_sd")
     return out
+
+
+# The older reforecast -----------------------------------------------------------------------------------------------
+
+#: The model of 2012, run each midnight from December 1984 to September 2020 with 11 members. It fills the years that the
+#: reforecast above does not cover.
+OLDER = "ftp.cdc.noaa.gov"
+#: The steps in its two files of each field: every 3 hours to 72, then every 6.
+_OLD_STEPS = {"": (*range(0, 73, 3), *range(78, 193, 6)), "_t190": tuple(range(186, 385, 6))}
+_OLD_FIELDS = {"t": "tmp_2m", "u": "ugrd_10m", "v": "vgrd_10m", "q": "spfh_2m", "p": "pres_msl", "cloud": "tcdc_eatm", "total": "apcp_sfc"}
+
+
+def _old_path(init: datetime, what: str, field: str, late: str) -> str:
+    stamp = f"{init:%Y%m%d%H}"
+    return f"Projects/Reforecast2/{init:%Y}/{init:%Y%m}/{stamp}/{what}/latlon/{field}_{stamp}_{what}{late}.grib2"
+
+
+def _messages(body: bytes) -> list[bytes]:
+    out, at = [], 0
+    while at < len(body):
+        if body[at : at + 4] != b"GRIB":
+            raise ValueError("a file of the older reforecast is cut short")
+        size = int.from_bytes(body[at + 8 : at + 16], "big")
+        out.append(body[at : at + size])
+        at += size
+    return out
+
+
+def older_terrain(sampler: Sampler) -> np.ndarray:
+    """The older model's ground height at each point in meters, plus a few tens that are the same everywhere: the height of
+    its lowest level."""
+    (body,) = net.ftp(OLDER, [_old_path(datetime(2012, 7, 1), "c00", "hgt_hybr", "")])
+    return sampler.at(decode(_messages(body)[0]))
+
+
+def older(init: datetime, sampler: Sampler, height: np.ndarray, parallel: int = 4, latest: int = int(STEPS[-1])) -> np.ndarray:
+    """One run of the older reforecast as ``(steps, channels, points)``, from its ensemble means and deviations. ``height`` is
+    the ground of the model. A run is about 100 MB, or 55 when ``latest`` is at most 192 hours."""
+    n, points = len(STEPS), len(sampler.latitude)
+    ends = [""] + ["_t190"] * (latest > 192)
+    asks = [(what, name, late) for what in ("mean", "sprd") for name in _OLD_FIELDS for late in ends if not (what == "sprd" and name in ("q", "cloud"))]
+    held = {c: np.full((n, points), np.nan, np.float32) for c in (*NAMES, "u_sd", "v_sd", "total", "q")}
+    place = {s: i for i, s in enumerate(STEPS.tolist())}
+    for (what, name, late), body in zip(asks, net.ftp(OLDER, [_old_path(init, w, _OLD_FIELDS[c], late) for w, c, late in asks], parallel)):
+        parts = _messages(body)
+        steps = _OLD_STEPS[late]
+        if len(parts) != len(steps):
+            raise net.NotFound(f"{_OLD_FIELDS[name]} of the older run of {init:%Y-%m-%d} holds {len(parts)} steps of {len(steps)}")
+        for step, part in zip(steps, parts):
+            # Both files hold hours 186 and 192, and the second is the coarser model's.
+            if step not in place or (late and step <= 192):
+                continue
+            i, field = place[step], decode(part)
+            if what == "sprd":
+                held["rain_sd" if name == "total" else f"{name}_sd"][i] = sampler.at(field) / (100 if name == "p" else 1)
+            elif name in ("t", "p"):
+                here, dx, dy = sampler.around(field)
+                if name == "t":
+                    held["t"][i], held["t_dx"][i], held["t_dy"][i] = here - 273.15, dx, dy
+                else:
+                    held["p"][i], held["p_dx"][i], held["p_dy"][i] = here / 100 - 1000, dx / 100, dy / 100
+            else:
+                # Cloud is a share of the sky here and a percentage in the newer files.
+                held[name][i] = sampler.at(field) * (100 if name == "cloud" else 1)
+    held["rh"] = np.stack([_humidity(q, t, height) for q, t in zip(held["q"], held["t"])])
+    _between(held, ("t", "t_sd", "t_dx", "t_dy", "u", "v", "u_sd", "v_sd", "rh", "cloud", "p", "p_sd", "p_dx", "p_dy"))
+    for i, step in enumerate(FINE):
+        if step > 72 and step % 6:
+            held["total"][i], held["rain_sd"][i] = held["total"][i + 1] / 2, held["rain_sd"][i + 1]
+    held["speed"] = np.sqrt(held["u"] ** 2 + held["v"] ** 2 + (10 / 11) * (held["u_sd"] ** 2 + held["v_sd"] ** 2))
+    held["speed_sd"] = _speed_sd(held["u"], held["v"], held["u_sd"], held["v_sd"], held["speed"])
+    held["rain"] = _buckets(held["total"])
+    return _assemble(**{c: held[c] for c in NAMES})
+
+
+def _between(held: dict[str, np.ndarray], names: tuple[str, ...]) -> None:
+    """Fill the 3-hour steps that the older runs lack past hour 72 with the mean of the steps on either side."""
+    for name in names:
+        for i, step in enumerate(FINE):
+            if step > 72 and step % 6:
+                held[name][i] = (held[name][i - 1] + held[name][i + 1]) / 2
 
 
 # The operational runs ---------------------------------------------------------------------------------------------

@@ -94,7 +94,7 @@ def forecast_windows(steps: np.ndarray, first: int, last: int, width: int) -> np
     # The day's range: the difference between the highest and lowest step within 12 hours of the window.
     near = np.abs(gefs.STEPS[None] - middle[:, None]) <= 12
     t = steps[:, 0]
-    high = np.stack([np.nanmax(t[k], axis=0) - np.nanmin(t[k], axis=0) for k in near])
+    high = np.stack([np.fmax.reduce(t[k], axis=0) - np.fmin.reduce(t[k], axis=0) for k in near])
     return np.concatenate([values, *[c[:, None] for c in changes], high[:, None]], axis=1).astype(np.float32)
 
 
@@ -330,8 +330,7 @@ def build(root: str | Path, kind: str, year: int, width: int = 3, bands: int = 5
     """Write one year of cases, and what was known at each station when each run was issued."""
     root = Path(root)
     target = root / "cases" / f"{kind}_{year}.parquet"
-    every = store.reforecast_inits() if kind == "reforecast" else store.operational_inits()
-    inits = [i for i in every if i.year == year]
+    inits = [i for i in store.inits(kind) if i.year == year]
     years = [y for y in (year - 1, year, year + 1) if (root / "observations" / f"{y}.npz").exists()]
     seen = Observations(root, years)
     first, last = BANDS[0][0], BANDS[-1][1]

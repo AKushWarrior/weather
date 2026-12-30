@@ -42,6 +42,8 @@ YEARS = tuple(range(2000, 2027))
 END = datetime(2026, 12, 27)
 #: The reforecast has one run a day. Every fourth day covers each weekday and keeps the transfer near 3 TB.
 REFORECAST_EVERY = timedelta(days=4)
+#: The older reforecast fills in for less than a year, and its server takes few connections.
+OLDER_EVERY = timedelta(days=8)
 #: Every 42 hours takes each of the four daily runs in turn, because a live forecast can start from any of them.
 OPERATIONAL_EVERY = timedelta(hours=42)
 
@@ -49,6 +51,16 @@ OPERATIONAL_EVERY = timedelta(hours=42)
 def reforecast_inits() -> list[datetime]:
     first, last = datetime(2000, 1, 1), datetime(2019, 12, 31)
     return [first + k * REFORECAST_EVERY for k in range(int((last - first) / REFORECAST_EVERY) + 1)]
+
+
+def older_inits() -> list[datetime]:
+    """The runs of the older reforecast. It serves the days that the newer one lacks, on either side of its 20 years."""
+    first, last = datetime(1999, 1, 1), datetime(2020, 9, 23)
+    return [first + k * OLDER_EVERY for k in range(int((last - first) / OLDER_EVERY) + 1)]
+
+
+def inits(kind: str) -> list[datetime]:
+    return {"reforecast": reforecast_inits, "older": older_inits}.get(kind, operational_inits)()
 
 
 def operational_inits() -> list[datetime]:
@@ -193,6 +205,17 @@ def _fields(path: Path) -> int:
         return held["values"].shape[1]
 
 
+def older_heights(root: str | Path) -> np.ndarray:
+    """The ground of the older reforecast's model at each station of the store."""
+    path = Path(root) / "older_height.npy"
+    if not path.exists():
+        table = pl.read_parquet(Path(root) / "stations.parquet")
+        scratch = path.with_name(f"{path.stem}.{os.getpid()}.npy")
+        np.save(scratch, gefs.older_terrain(Sampler(table["latitude"].to_numpy(), table["longitude"].to_numpy())))
+        scratch.replace(path)
+    return np.load(path)
+
+
 def write_forecast(root: str | Path, kind: str, init: datetime) -> str:
     path = path_of(root, kind, init)
     if path.exists() and (kind != "nbm" or _fields(path) == len(nbm.FIELDS)):
@@ -213,6 +236,8 @@ def write_forecast(root: str | Path, kind: str, init: datetime) -> str:
         return "written"
     if kind == "reforecast":
         values = gefs.reforecast(init, sampler, table["model_height"].to_numpy().astype(np.float32))
+    elif kind == "older":
+        values = gefs.older(init, sampler, older_heights(root).astype(np.float32), parallel=5)
     elif kind in PLACE_SETS:
         values = gefs.operational(init, sampler, [int(k) for k in gefs.STEPS if k <= PLACE_LEAD + 24])
     else:

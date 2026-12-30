@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import os
 import re
+import threading
+import time
 import urllib.parse
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -53,6 +55,42 @@ def get(url: str, span: tuple[int, int | None] | None = None, headers: dict[str,
             raise OSError(f"{url} answered {reply.status}: {reply.data[:200]!r}")
         return reply.data
     raise OSError(f"{url} could not be read")
+
+
+def ftp(host: str, paths: Iterable[str], parallel: int = 4) -> list[bytes]:
+    """Whole files from an anonymous FTP server, in the order asked, over ``parallel`` connections at most."""
+    import ftplib
+
+    paths, held = list(paths), threading.local()
+
+    def one(path: str) -> bytes:
+        for attempt in range(4):
+            try:
+                if getattr(held, "line", None) is None:
+                    held.line = ftplib.FTP(host, timeout=90)
+                    held.line.login("anonymous", USER_AGENT)
+                    open_lines.append(held.line)
+                got: list[bytes] = []
+                held.line.retrbinary(f"RETR {path}", got.append, blocksize=1 << 18)
+                return b"".join(got)
+            except ftplib.error_perm as wrong:
+                if str(wrong).startswith("550"):
+                    raise NotFound(f"ftp://{host}/{path} is not there") from None
+                raise
+            except (OSError, EOFError, ftplib.Error):
+                held.line = None
+                if attempt == 3:
+                    raise
+                time.sleep(2.0**attempt)
+        raise OSError(f"ftp://{host}/{path} could not be read")
+
+    open_lines: list = []
+    try:
+        with ThreadPoolExecutor(parallel) as pool:
+            return list(pool.map(one, paths))
+    finally:
+        for line in open_lines:
+            line.close()
 
 
 def get_many(asks: Iterable[tuple[str, tuple[int, int | None] | None]], parallel: int = PARALLEL) -> list[bytes]:

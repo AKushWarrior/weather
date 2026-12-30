@@ -27,7 +27,7 @@ MOUNT = {ROOT: volume}
 def _inits(kind: str) -> list:
     from weather import store
 
-    return store.reforecast_inits() if kind == "reforecast" else store.operational_inits()
+    return store.inits(kind)
 
 
 @app.function(image=image, volumes=MOUNT, cpu=4, memory=8192, timeout=3600)
@@ -56,6 +56,14 @@ def forecast(kind: str, init):
     from weather import store
 
     return _timed(store.write_forecast, kind, init)
+
+
+@app.function(image=image, volumes=MOUNT, cpu=2, memory=3072, timeout=1800, retries=2, max_containers=4, region="us-east")
+def older(init):
+    """A run of the older reforecast. Four of these make 20 connections to its server, which is enough."""
+    from weather import store
+
+    return _timed(store.write_forecast, "older", init)
 
 
 @app.function(image=image, volumes=MOUNT, cpu=2, memory=6144, timeout=3600, retries=2, max_containers=30,
@@ -278,7 +286,7 @@ def prepare():
 
 @app.local_entrypoint()
 def extract(only: str = "", limit: int = 0):
-    """``--only`` takes one of the four kinds, and ``--limit`` that many pieces of each."""
+    """``--only`` takes one of the five kinds, and ``--limit`` that many pieces of each."""
     import time
 
     from weather import store
@@ -290,6 +298,8 @@ def extract(only: str = "", limit: int = 0):
         if only in ("", kind):
             args = [(kind, i) for i in _inits(kind)[-limit:]]
             calls.append((kind, forecast.starmap(args, return_exceptions=True, order_outputs=False)))
+    if only in ("", "older"):
+        calls.append(("older", older.map(_inits("older")[-limit:], return_exceptions=True, order_outputs=False)))
     for kind, results in calls:
         wall, cpu, failed = [], [], 0
         for r in results:
