@@ -229,7 +229,7 @@ def finish(name: str, development: str, final: str):
 def release(development: str = "", final: str = "", only: str = ""):
     if only in ("", "relief"):
         print(relief.remote(), flush=True)
-    if only in ("", "fit"):
+    if only in ("", "fit", "whole"):
         for done in whole.starmap([("whole", v) for v in ("t", "wind", "wet")]):
             print(done, flush=True)
     if only in ("", "fit", "finish"):
