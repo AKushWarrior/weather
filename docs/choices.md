@@ -102,8 +102,10 @@ to 2.14 mph.
   source in 2018 would look like a change in the wind.
 - AORC takes in airports' readings, so its error at an airport left out of my training is flattered. City air monitors
   are the fairer test, because as far as I can tell AORC does not take them in.
-- The gust comes from ERA5's own gust, corrected in the same way. Its error at airports left out is 3.6 mph, and it
-  correlates with the reports at 0.80. The corrected mean wind alone correlates with them at 0.76.
+- The gust comes from ERA5's own gust, corrected in the same way. Airports report a gust in only 15 percent of hours. My
+  first version counted the other hours as the mean wind, and against the true peaks it missed by 4.4 mph and leaned 3.5
+  mph low. NOAA's one-minute file shows that the gust in those hours passes the mean wind by 3 to 7 mph. An estimate
+  learned from it now fills them, and the miss is 3.5 mph.
 - Sixteen airports correct each hour: the nearest that reported in it, among the 64 nearest. With eight, the error was
   within 0.4 percent of that.
 - Direction at the place is the source's own. Neither the airports of the hour nor a layer like the one for speed brought

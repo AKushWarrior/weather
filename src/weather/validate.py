@@ -759,6 +759,8 @@ def learn_past(root: str | Path, config: TrainConfig, base: str, test: int | Non
     begin, end = (np.inf, np.inf) if test is None else (season_start(test), season_start(test + 1))
     hours, guess = _hours_of(root, base, "analysis", begin, end, config.gap_days, keep, True)
     seen = _seen_at(root, hours, keep, tables[1:])
+    if "gust" in guess:
+        seen = past.with_gusts(base, seen, guess["gust"])
     early, late = np.flatnonzero(hours < begin), np.flatnonzero(hours >= begin)
     log(f"{base}: {len(early)} hours to learn from and {len(late)} to score, at {m} airports and {len(both) - m} places")
     trait, _ = local.traits(both, _stands_out(root, sites))
@@ -768,7 +770,7 @@ def learn_past(root: str | Path, config: TrainConfig, base: str, test: int | Non
         came, when = {v: seen[v][..., early, :][..., open_] for v in guess}, hours[early]
         if base == "ERA5":
             when_first, first = _hours_of(root, base, "early", np.inf, np.inf, 0, keep, False)
-            seen_first = _seen_at(root, when_first, keep, [])
+            seen_first = past.with_gusts(base, _seen_at(root, when_first, keep, []), first["gust"])
             learn, came = ({v: np.concatenate([a[v][..., open_], b[v]], axis=-2) for v in guess}
                            for a, b in ((first, learn), (seen_first, came)))
             when = np.concatenate([when_first, when])

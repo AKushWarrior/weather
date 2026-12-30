@@ -79,6 +79,16 @@ This command scores the corrections of past weather on the same development year
 modal run --detach jobs/train.py::history --name history
 ```
 
+These commands read the peak wind of every minute at airports, learn from it what a gust was when none was reported, and
+score the corrected gusts. If the second prints other numbers than `weather.past` holds in `_UNREPORTED`, put them there
+and fit the corrections again:
+
+```bash
+modal run --detach jobs/gusts.py::peaks
+modal run jobs/gusts.py::fit
+modal run jobs/gusts.py::score --name history
+```
+
 ## Write the files callers download
 
 1. Fit the corrections of past weather on every year:

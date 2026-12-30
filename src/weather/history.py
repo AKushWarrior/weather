@@ -121,6 +121,8 @@ def _open(made: Past, coarse: str, table: pl.DataFrame, sites: Sites, index: np.
         held = gefs.first_hours(hours, latitude, longitude, newest=live.newest_run(live.now(), 9))[:, : 4 if gusts else 3]
     guess, n = past.plain(held), len(sites)
     speed = guess["wind"]
+    if gusts:
+        seen = past.with_gusts(coarse, seen, guess["gust"][:, n:])
     said = {v: made.airports.at(v, sites, guess[v][..., :n], speed[:, :n], hours, near, guess[v][..., n:], speed[:, n:], seen[v], index)
             for v in guess}
     return near, seen, guess, said

@@ -151,14 +151,15 @@ ERA5 and AORC run months behind. The most recent hours use the first hours of GE
 the same two steps, and URMA's hourly precipitation. The columns `temperature_from`, `wind_from`, and `open_wind_from`
 name the source of each row.
 
-With `gusts=True`, the table also has `open_wind_gust`. A station reports a gust only when the wind rises and falls by
-enough, and most hours have none. The column therefore holds the gust an airport there would report, or the mean wind in
-an hour when it would report none. ERA5 has a gust for every hour, and it is far too high for a quantity defined that
-way. The same two corrections bring it down. In the strongest hours the result still falls short of the reported gust,
-because an estimate made from stations around a point is smoother than a reading at it. ERA5's archive adds a month's
-gust after its wind, and the gust comes from GEFS until then. The column `wind_gust_from` says which.
+With `gusts=True`, the table also has `open_wind_gust`: the highest wind over open ground in the 10 minutes before the
+hour's report, which is what an airport means by a gust. An airport reports one only when the wind rises and falls by
+enough, in about 15 percent of hours. In the other hours the airport's gust is estimated from its mean wind and the
+source's gust, by a formula learned from NOAA's record of the peak wind in every minute. The same two corrections then
+apply. In the strongest hours the result falls short of the true gust, because an estimate made from stations around a
+point is smoother than a reading at it.
 
-The column `uncorrected_wind_gust` is the gust as that source gives it. It runs well above what airports report, and it
-holds more about how unsteady the air was in an hour without a reported gust. ERA5's and GEFS's are not on one scale.
+ERA5's archive adds a month's gust after its wind, and the gust comes from GEFS until then. The column `wind_gust_from`
+says which. The column `uncorrected_wind_gust` is the gust as that source gives it. ERA5's and GEFS's are not on one
+scale.
 
 A location within 1 km of a station returns that station's own readings wherever it has them.

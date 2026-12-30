@@ -111,8 +111,8 @@ A finer analysis serves the later years. It is published once a year, so 2026 ha
 columns `temperature_from` and `wind_from` name the source of each hour. The open wind has one source in every year
 apart from the last three months or so, and it suits a comparison across years.
 
-With `gusts=True`, `open_wind_gust` is the gust an airport there would report, or the mean wind when it would report none,
-and `uncorrected_wind_gust` is the gust as the source gives it. Gusts are read only when you ask for them, because their
+With `gusts=True`, `open_wind_gust` is the highest wind over open ground in the 10 minutes before the hour's report, and
+`uncorrected_wind_gust` is the gust as the source gives it. Gusts are read only when you ask for them, because their
 files are large. A year takes about 1.5 GB of transfer however many places you have, and 16 GB more with gusts, so ask
 for the hours you need.
 

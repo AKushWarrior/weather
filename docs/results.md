@@ -239,10 +239,13 @@ airfield measures the open wind.
 | Wind speed, mph | GEFS, first hours | City air monitors | 174 | 2.98 | 2.05 | -0.94 [-0.97, -0.90] |
 | Open wind speed, mph | ERA5 | Airports | 462 | 3.27 | 2.91 | -0.36 [-0.37, -0.34] |
 | Open wind speed, mph | GEFS, first hours | Airports | 462 | 3.18 | 2.87 | -0.31 [-0.32, -0.30] |
-| Open wind gust, mph | ERA5 | Airports | 462 | 7.52 | 3.61 | -3.92 [-3.99, -3.84] |
-| Open wind gust, mph | GEFS, first hours | Airports | 462 | 6.27 | 3.64 | -2.63 [-2.73, -2.53] |
+| Open wind gust, mph | ERA5 | Airports | 181 | 4.66 | 3.46 | -1.20 [-1.30, -1.10] |
+| Open wind gust, mph | GEFS, first hours | Airports | 181 | 4.81 | 3.59 | -1.22 [-1.33, -1.12] |
 
-A gust here is the one the airport reported, or the mean wind in an hour when it reported none.
+A gust here is the highest wind of the 10 minutes before the airport's report. NOAA publishes the peak wind of every
+minute at these airports, so the test covers 39,052 hours, whether or not a gust was reported. They come from 12 months,
+one in each season of the three years. The estimate that stands in for an unreported gust was learned in the same months,
+at other airports.
 
 Direction at a place is the source's own. The table has its mean error in degrees, in hours when the station's wind blew
 at 10 mph or more.
@@ -258,8 +261,8 @@ at 10 mph or more.
 Three things make these errors look different from what your place will have:
 
 - AORC takes in airports' readings, so its error at airports is flattered. City air monitors are the fairer test.
-- Strong gusts come out too low. In hours when an airport did report a gust, the corrected one was 6 mph lower on
-  average.
+- Strong gusts come out too low. In hours when the true gust was 25 mph or more, ERA5's corrected one was 6.8 mph lower
+  on average.
 - Part of every error is the station's own: where its instrument stands, how it is kept, and the minutes it averages.
 
 ## What limits this test

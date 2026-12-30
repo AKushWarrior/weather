@@ -28,7 +28,7 @@ from . import direction, local
 from .learn import Batch, _offset_basis
 from .place import Kriging, Sites
 
-#: ``gust`` is what an airport reports as a gust, or the mean wind in an hour when it reports none.
+#: ``gust`` is the highest wind of 10 minutes, which an airport reports as a gust in about 15 percent of hours.
 VARIABLES = ("t", "wind", "vector", "gust")
 #: What a station's difference multiplies, and what can't fall below zero.
 _SPEEDS = ("wind", "gust")
@@ -38,6 +38,10 @@ NEAREST = 16
 #: about a third did. ``_carry`` packs who reported into 64 bits.
 MOST = 64
 _LEAST, _MOST = 0.25, 4.0
+#: By how many mph the gust passes the mean wind when an airport reports none, by analysis: a constant, what a calm adds, and
+#: the shares of the mean wind and of the analysis's gust. ``minutes.fit`` learned them at 661 airports from July 2021 to
+#: June 2024.
+_UNREPORTED = {"ERA5": (0.735, 1.472, 0.129, 0.164), "GEFS": (1.509, 1.664, 0.209, 0.071)}
 
 
 def grid_of(hours: np.ndarray, speed: np.ndarray) -> Batch:
@@ -287,7 +291,16 @@ def plain(values: np.ndarray) -> dict[str, np.ndarray]:
 
 
 def readings(t: np.ndarray, wind: np.ndarray, direction: np.ndarray, gust: np.ndarray) -> dict[str, np.ndarray]:
-    """Readings by ``VARIABLES``, from degrees Fahrenheit, mph, and the direction the wind comes from."""
+    """Readings by ``VARIABLES``, from degrees Fahrenheit, mph, and the direction the wind comes from. Where no gust was
+    reported, the gust is the mean wind, until ``with_gusts`` estimates it."""
     from .cases import hourly_vectors
 
     return {"t": t, "wind": wind, "vector": hourly_vectors(wind, direction), "gust": np.where(np.isfinite(gust), gust, wind)}
+
+
+def with_gusts(base: str, seen: dict[str, np.ndarray], gust: np.ndarray) -> dict[str, np.ndarray]:
+    """``readings`` with an estimate of the gust in the hours when an airport reported none. ``gust`` is what the analysis
+    ``base`` gives at the same hours and airports."""
+    first, calm, share, theirs = _UNREPORTED[base]
+    wind = seen["wind"]
+    return seen | {"gust": np.where(seen["gust"] <= wind, wind + first + calm * (wind < 1) + share * wind + theirs * gust, seen["gust"])}
