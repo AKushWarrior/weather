@@ -722,10 +722,15 @@ def _hours_of(root: Path, base: str, folder: str, begin: float, end: float, gap:
     """The hours of a sample that lie before ``begin`` or from there to ``end``, less ``gap`` days ahead of ``begin``, and one
     analysis at them, at the airports kept and then at every place."""
     parts = sorted((root / folder).glob("*.npz"), key=lambda p: tuple(int(x) for x in p.stem.split("_")))
+    if base == "GEFS":
+        parts = [root / "first_hours" / p.name for p in parts]
+    elif base != "AORC":
+        parts = [root / base.lower() / f"{folder}_{p.name}" for p in parts]
+    if base == "HRRR":  # It begins partway through the earlier sample.
+        parts = [p for p in parts if p.exists()]
 
-    def read(path: Path) -> tuple[np.ndarray, np.ndarray] | None:
-        held = {"AORC": path, "ERA5": root / "era5" / f"{folder}_{path.name}", "GEFS": root / "first_hours" / path.name}[base]
-        with np.load(held) as part:
+    def read(path: Path) -> tuple[np.ndarray, np.ndarray]:
+        with np.load(path) as part:
             hours, values = part["hours"], part["values"]
         some = (hours < begin - 24 * gap) | ((hours >= begin) & (hours < end))
         some &= np.isfinite(values[:, 0, : len(keep)]).any(1)
@@ -739,7 +744,7 @@ def _hours_of(root: Path, base: str, folder: str, begin: float, end: float, gap:
 
 def learn_past(root: str | Path, config: TrainConfig, base: str, test: int | None = None, log=print, nearest: int = past.NEAREST,
                ) -> tuple[past.Past, pl.DataFrame | None]:
-    """Learn to correct one analysis: ``"ERA5"``, ``"AORC"``, or ``"GEFS"``.
+    """Learn to correct one analysis: ``"ERA5"``, ``"HRRR"``, ``"AORC"``, or ``"GEFS"``.
 
     With ``test``, only hours before July 1 of that year teach, and the result is compared with readings from then through
     the next June. A fifth of the clusters of airports, and the places nearest them, are then unseen: none of their readings
@@ -768,7 +773,7 @@ def learn_past(root: str | Path, config: TrainConfig, base: str, test: int | Non
     if base != "AORC":
         learn = {v: guess[v][..., early, :][..., open_] for v in guess}
         came, when = {v: seen[v][..., early, :][..., open_] for v in guess}, hours[early]
-        if base == "ERA5":
+        if base != "GEFS":
             when_first, first = _hours_of(root, base, "early", np.inf, np.inf, 0, keep, False)
             seen_first = past.with_gusts(base, _seen_at(root, when_first, keep, []), first["gust"])
             learn, came = ({v: np.concatenate([a[v][..., open_], b[v]], axis=-2) for v in guess}

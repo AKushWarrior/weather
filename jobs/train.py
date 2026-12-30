@@ -267,7 +267,7 @@ def past_weather(name: str, base: str, test: int | None, nearest: int):
 
 
 @app.local_entrypoint()
-def history(name: str = "history", seasons: str = "2021,2022,2023", bases: str = "ERA5,AORC,GEFS", whole: bool = False,
+def history(name: str = "history", seasons: str = "2021,2022,2023", bases: str = "ERA5,AORC,GEFS,HRRR", whole: bool = False,
             nearest: int = 16):
     """Score the corrections of past weather, or with ``whole`` fit the ones a caller gets on every hour and station."""
     tests = [None] if whole else [int(y) for y in seasons.split(",")]
@@ -449,13 +449,15 @@ def pasts(development: str, final: str, turning: str = "", editions: str = "edit
 def past_corrections(name: str):
     """Write the file behind ``WeatherModel.history``, from the fits that ``history --whole`` made."""
     import pickle
+    from dataclasses import replace
     from pathlib import Path
 
-    from weather import files, pool
+    from weather import files, pool, store
 
     volume.reload()
     parts, path = Path(ROOT) / "runs" / name / "parts", Path(ROOT) / "release" / pool.PAST_WEATHER
-    files.save(path, {base: pickle.loads((parts / f"whole_{base}.pickle").read_bytes()) for base in ("ERA5", "AORC", "GEFS")})
+    made = {base: pickle.loads((parts / f"whole_{base}.pickle").read_bytes()) for base in ("ERA5", "AORC", "GEFS", "HRRR")}
+    files.save(path, made | {"HRRR": replace(made["HRRR"], level=store.read_level(ROOT))})
     volume.commit()
     return {"file": path.name, "megabytes": path.stat().st_size / 1e6}
 

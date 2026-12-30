@@ -128,7 +128,7 @@ weight in all six trials.
 
 ## Past weather
 
-`history` is a separate product with the same local layer. It joins four sources, because none is the best everywhere:
+`history` is a separate product with the same local layer. It joins several sources, because none is the best everywhere:
 
 | What | Years | Source |
 |---|---|---|
@@ -161,5 +161,24 @@ point is smoother than a reading at it.
 ERA5's archive adds a month's gust after its wind, and the gust comes from GEFS until then. The column `wind_gust_from`
 says which. The column `uncorrected_wind_gust` is the gust as that source gives it. ERA5's and GEFS's are not on one
 scale.
+
+With `hrrr=True`, NOAA's High-Resolution Rapid Refresh (HRRR) joins from August 2014 on. It is a forecast on a 3 km grid
+that starts again every hour, and `history` reads the forecast for one hour ahead. HRRR is corrected in the same two steps
+as ERA5, and the results are averaged:
+
+| What | Years | Shares |
+|---|---|---|
+| Open wind (speed, direction, and gust) | Since August 2014 | 65 percent HRRR, 35 percent ERA5 |
+| Temperature at the place | August 2014 through 2015 | 65 percent HRRR, 35 percent ERA5 |
+| Wind at the place | August 2014 through 2017 | 65 percent HRRR, 35 percent ERA5 |
+| | Since 2018 | 60 percent AORC, 20 percent HRRR, 20 percent ERA5 |
+
+GEFS takes ERA5's part in the most recent hours, and a source that lacks an hour leaves it to the others. The `_from`
+columns then name every source, such as `ERA5+HRRR`, and `uncorrected_wind_gust` is HRRR's.
+
+HRRR's mean wind in a cell depends on the trees and buildings that its version puts there, and three new versions have
+changed them. Taken as published, that would look like a change in the wind. So each version's wind is first multiplied,
+cell by cell, by the ratio of ERA5's mean wind to its own over the same hours, a sample from the version's whole life.
+HRRR then adds the weather of the hour, and the level stays ERA5's in every year.
 
 A location within 1 km of a station returns that station's own readings wherever it has them.

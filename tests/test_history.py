@@ -166,6 +166,7 @@ def test_each_year_comes_from_its_own_analysis(monkeypatch, year, sources):
 
     class Made:
         airports, local = asis, {"t": asis, "wind": asis}
+        level = object()
         place = staticmethod(lambda variable, said, speed, hours, longitude, coefficients: said)
         turned = staticmethod(lambda vector: vector / np.hypot(*vector))
 
@@ -213,6 +214,84 @@ def test_each_year_comes_from_its_own_analysis(monkeypatch, year, sources):
     assert out["raw_gust_from"].tolist() == ["GEFS", "ERA5"] and out["open_from"].tolist() == ["ERA5"] * 2
     np.testing.assert_allclose(out["open"], 2 * mph, rtol=1e-4)
 
+    # HRRR joins the average in the hours that it has, from 2014 on.
+    def finer(hours, latitude, longitude, level):
+        assert level is Made.level
+        out = np.broadcast_to(np.array([30.0, 0, 6, 8])[None, :, None], (len(hours), 4, len(latitude))).copy()
+        out[hours == start] = np.nan
+        return out
+
+    monkeypatch.setattr(history.hrrr, "fields", finer)
+    monkeypatch.setattr(era5, "gusts", lambda hours, latitude, longitude: np.full((len(hours), len(latitude)), 7.0))
+    plain_, out = history.reconstruct(*given, gusts=True), history.reconstruct({**given[0], "HRRR": Made}, *given[1:], gusts=True, with_hrrr=True)
+    for name in plain_:
+        same = plain_[name] == out[name]
+        assert np.all(same[..., 0, :] if same.ndim > 1 else same[0]), name
+    if year < 2014:
+        assert out["open_from"].tolist() == ["ERA5"] * 2
+        return
+    a, b = history._HRRR, history._BESIDE_AORC
+    np.testing.assert_allclose(out["open"][1], (6 * a + 2 * (1 - a)) * mph, rtol=1e-4)
+    np.testing.assert_allclose(out["open_vector"][1, 1], -(6 * a + 2 * (1 - a)) * mph, rtol=1e-4)
+    np.testing.assert_allclose(out["open_gust"][1], (8 * a + 7 * (1 - a)) * mph, rtol=1e-4)
+    np.testing.assert_allclose(out["raw_gust"][1], 8 * mph, rtol=1e-4)
+    np.testing.assert_allclose(out["t"], plain_["t"])
+    there = 4 * (1 - 2 * b) + (2 + 6) * b if year == 2020 else 6 * a + 2 * (1 - a)
+    np.testing.assert_allclose(out["wind"][1], there * mph, rtol=1e-4)
+    np.testing.assert_allclose(out["vector"][1, 1], -there * mph, rtol=1e-4)
+    assert out["open_from"].tolist() == ["ERA5", "ERA5+HRRR"] and out["raw_gust_from"].tolist() == ["ERA5", "HRRR"]
+    assert out["wind_from"][1] == ("AORC+ERA5+HRRR" if year == 2020 else "ERA5+HRRR") and out["t_from"][1] == "AORC"
+
+
+def test_hrrr_is_read_an_hour_ahead_and_turned_to_true_north(monkeypatch):
+    asked = []
+
+    def get(url, span=None):
+        asked.append(url)
+        if "t03z" in url:
+            raise history.hrrr.net.NotFound(url)
+        return b"index" if url.endswith(".idx") else span
+
+    monkeypatch.setattr(history.hrrr.net, "get", get)
+    monkeypatch.setattr(history.hrrr.net, "spans", lambda index, fields: fields)
+    parts = {":TMP:": 280.0, ":UGRD:": 0.0, ":VGRD:": 5.0, ":GUST:": 9.0}
+    monkeypatch.setattr(history.hrrr, "decode_flat", lambda span: np.full((1059, 1799), next(x for k, x in parts.items() if k in span)))
+    hour = int((datetime(2019, 6, 2, 0) - datetime(1970, 1, 1)).total_seconds() // 3600)
+    out = history.hrrr.fields(np.array([hour, hour + 4]), np.array([38.5, 45.0, 10.0]), np.array([-97.5, -75.0, -97.5]), parallel=1)
+    assert asked[0].endswith("hrrr.20190601/conus/hrrr.t23z.wrfsfcf01.grib2.idx")
+    np.testing.assert_allclose(out[0, :, 0], [6.85, 0, 5, 9], atol=1e-4)
+    # East of the middle of the grid, its north points to the east of true north.
+    np.testing.assert_allclose(np.hypot(*out[0, 1:3, 1]), 5, rtol=1e-5)
+    assert out[0, 1, 1] > 0
+    assert np.isnan(out[0, :, 2]).all() and np.isnan(out[1]).all()
+    # The level changes the wind, and leaves the temperature and the gust.
+    half = history.hrrr.Level(np.full((4, 1059, 1799), -69, np.int8))
+    scaled = history.hrrr.fields(np.array([hour]), np.array([38.5]), np.array([-97.5]), half, parallel=1)
+    np.testing.assert_allclose(scaled[0, :, 0], [6.85, 0, 2.508, 9], atol=1e-3)
+
+
+def test_each_version_of_hrrr_is_brought_to_the_mean_wind_of_era5(tmp_path, monkeypatch):
+    from weather import store
+
+    hrrr, first = history.hrrr, lambda when: int((when - datetime(1970, 1, 1)).total_seconds() // 3600) + 1
+    changes = np.array([first(v) for v in hrrr.VERSIONS])
+    assert hrrr.version(changes).tolist() == [1, 2, 3] and hrrr.version(changes - 1).tolist() == [0, 1, 2]
+    latitude, longitude = hrrr.GRID.points()
+    row, column = hrrr.GRID.cell(latitude, longitude)
+    assert np.abs(row - np.arange(1059)[:, None]).max() < 1e-6 and np.abs(column - np.arange(1799)).max() < 1e-6
+
+    # ERA5's wind grows to the north, and HRRR's is the same everywhere until its version changes in December 2020.
+    monkeypatch.setattr(era5, "fields", lambda hours, south, west, names: np.stack(
+        [np.broadcast_to(south / 10, (len(hours), len(south))), np.zeros((len(hours), len(south)))], axis=1))
+    monkeypatch.setattr(hrrr, "speeds", lambda hours: (np.full((1059, 1799), 5.0 if hrrr.version(hours)[0] == 3 else 2.0) * len(hours),
+                                                       np.ones(len(hours), bool)))
+    for year, month in ((2015, 1), (2017, 1), (2019, 1), (2020, 12)):
+        store.write_level(tmp_path, year, month)
+    assert store.merge_level(tmp_path)[3] > 20
+    level, places = store.read_level(tmp_path), (np.array([30.0, 45.0]), np.array([-97.0, -80.0]))
+    out = level.at(np.array([changes[0] - 9000, changes[2] + 1]), *places)
+    np.testing.assert_allclose(out, [[1.5, 2.25], [0.6, 0.9]], rtol=0.01)
+
 
 def test_plain_turns_an_analysis_into_the_units_of_the_readings():
     out = past.plain(np.array([[[10.0], [3.0], [4.0]]]))
@@ -233,9 +312,13 @@ def test_more_airports_are_read_until_enough_reported(monkeypatch):
         asked.append(near)
         return {"t": held[:, near]}
 
+    class Learned:
+        pass
+
+    Learned.airports = airports
     monkeypatch.setattr(history, "_readings", readings)
     to, own = sites[np.array([3, 90])], np.array([3, -1])
-    near, seen = history._neighbors(airports, None, to, own, np.arange(2), np.ones((2, 2), bool), ["t"])
+    near, seen = history._neighbors([Learned], None, to, own, np.arange(2), np.ones((2, 2), bool), ["t"])
     assert len(asked) == 3 and 3 in near and len(near) == len(set(near)) == sum(map(len, asked))
     np.testing.assert_array_equal(seen["t"], held[:, near])
     close = np.argsort(-Kriging._shared(to, sites, 200.0, 500.0), axis=1)[:, : past.MOST]
@@ -243,5 +326,5 @@ def test_more_airports_are_read_until_enough_reported(monkeypatch):
     # An hour that nobody wants does not ask for more.
     asked.clear()
     held[0] = 50.0
-    history._neighbors(airports, None, to, own, np.arange(2), np.array([[True, True], [False, False]]), ["t"])
+    history._neighbors([Learned], None, to, own, np.arange(2), np.array([[True, True], [False, False]]), ["t"])
     assert len(asked) == 1

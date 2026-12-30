@@ -28,7 +28,7 @@ RELEASE = "https://github.com/AKushWarrior/weather/releases/download/store-1"
 FITTED = "pooled-1.npz"
 #: ``urma.relief`` and ``urma.solve_bend``, packed.
 RELIEF = "atlas-1.npz"
-PAST_WEATHER = "history-1.npz"
+PAST_WEATHER = "history-2.npz"
 #: The test years on which stages are chosen, and the two that were read once, after every choice was made. Each is forecast by
 #: a model trained on the years before it. A test year, which the code calls a season, runs from July through June.
 DEVELOPMENT, FINAL = (2021, 2022, 2023), (2024, 2025)

@@ -54,6 +54,15 @@ class Lambert:
         x0, y0 = self._xy(np.array(self.first_latitude), np.array(self.first_longitude))
         return (y - y0) / self.step, (x - x0) / self.step
 
+    def points(self) -> tuple[np.ndarray, np.ndarray]:
+        """The latitude and the longitude of each cell, as ``(rows, columns)``."""
+        n = np.sin(np.radians(self.cone))
+        x0, y0 = self._xy(np.array(self.first_latitude), np.array(self.first_longitude))
+        x, y = np.meshgrid(x0 + np.arange(self.columns) * self.step, y0 + np.arange(self.rows) * self.step)
+        scale = np.cos(np.radians(self.cone)) * np.tan(np.pi / 4 + np.radians(self.cone) / 2) ** n / n
+        latitude = 2 * np.arctan((self.radius * scale / np.hypot(x, y)) ** (1 / n)) - np.pi / 2
+        return np.degrees(latitude), self.center + np.degrees(np.arctan2(x, -y) / n)
+
     def at(self, field: np.ndarray, latitude: np.ndarray, longitude: np.ndarray) -> np.ndarray:
         """``field`` (``..., rows, columns``) at each point, bilinear."""
         row, column = self.cell(latitude, longitude)

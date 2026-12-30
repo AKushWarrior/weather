@@ -368,20 +368,69 @@ def write_analysis(root: str | Path, year: int, block: int, hours: list[int], fo
     return "written"
 
 
+def write_level(root: str | Path, year: int, month: int) -> str:
+    """The summed wind of HRRR and of ERA5 over every 29th hour of a month, by version of HRRR."""
+    from . import era5, hrrr
+
+    path = Path(root) / "hrrr_level" / f"{year}_{month}.npz"
+    if path.exists():
+        return "kept"
+    begin, end = (int((datetime(year + m // 12, m % 12 + 1, 1) - datetime(1970, 1, 1)) / timedelta(hours=1)) for m in (month - 1, month))
+    hours = np.arange(begin + begin % 29, end, 29)
+    south, west = np.meshgrid(np.arange(20, 54, 0.25), np.arange(-136, -59, 0.25), indexing="ij")
+    ours, theirs, many = (np.zeros((len(hrrr.VERSIONS) + 1, *shape), np.float32) for shape in ((hrrr.GRID.rows, hrrr.GRID.columns), south.shape, ()))
+    coarse = era5.fields(hours, south.ravel(), west.ravel(), ("u", "v"))
+    for v in np.unique(hrrr.version(hours)):
+        some = np.flatnonzero(hrrr.version(hours) == v)
+        ours[v], there = hrrr.speeds(hours[some])
+        theirs[v] = np.hypot(coarse[some[there], 0], coarse[some[there], 1]).sum(0).reshape(south.shape)
+        many[v] = there.sum()
+    _save(path, ours=ours, theirs=theirs, many=many)
+    return "written"
+
+
+def merge_level(root: str | Path) -> list[int]:
+    """Write ``hrrr_level.npz``, from every month, and give the hours behind each version."""
+    from . import hrrr
+
+    ours = theirs = many = 0
+    for path in sorted((Path(root) / "hrrr_level").glob("*.npz")):
+        with np.load(path) as held:
+            ours, theirs, many = ours + held["ours"].astype(float), theirs + held["theirs"].astype(float), many + held["many"]
+    latitude, longitude = hrrr.GRID.points()
+    down, along = (latitude - 20) * 4, (longitude + 136) * 4
+    i, j = np.floor(down).astype(int), np.floor(along).astype(int)
+    a, b = down - i, along - j
+    at = ((1 - a) * (1 - b) * theirs[:, i, j] + (1 - a) * b * theirs[:, i, j + 1] + a * (1 - b) * theirs[:, i + 1, j]
+          + a * b * theirs[:, i + 1, j + 1])
+    _save(Path(root) / "hrrr_level.npz", ratio=hrrr.Level.of(at, ours).ratio)
+    return many.astype(int).tolist()
+
+
+def read_level(root: str | Path):
+    from .hrrr import Level
+
+    with np.load(Path(root) / "hrrr_level.npz") as held:
+        return Level(held["ratio"])
+
+
 def write_guess(root: str | Path, base: str, path: str) -> str:
-    """ERA5 or the first hours of GEFS runs at the hours and points of a file of the 1 km analysis, which ``path`` names under
-    ``root``. The later sample is ``analysis`` and the earlier one, which only ERA5 covers, ``early``."""
-    from . import era5
+    """ERA5, HRRR, or the first hours of GEFS runs at the hours and points of a file of the 1 km analysis, which ``path`` names
+    under ``root``. The later sample is ``analysis``, and the earlier one, which GEFS does not cover, ``early``."""
+    from . import era5, hrrr
 
     root, given = Path(root), Path(path)
-    out = root / ("era5" if base == "ERA5" else "first_hours") / (f"{given.parent.name}_{given.name}" if base == "ERA5" else given.name)
+    out = root / "first_hours" / given.name if base == "GEFS" else root / base.lower() / f"{given.parent.name}_{given.name}"
     if out.exists():
         return "kept"
     with np.load(root / given) as held:
         hours = held["hours"]
+    if base == "HRRR" and hours.min() < (hrrr.FIRST - datetime(1970, 1, 1)) / timedelta(hours=1):
+        return "too early"
     tables = [pl.read_parquet(root / f"{name}.parquet") for name in ("stations", *PLACE_SETS)]
     latitude, longitude = (np.concatenate([t[c].to_numpy() for t in tables]) for c in ("latitude", "longitude"))
-    values = era5.fields(hours, latitude, longitude) if base == "ERA5" else gefs.first_hours(hours, latitude, longitude)
+    read = {"ERA5": era5.fields, "HRRR": lambda *at: hrrr.fields(*at, read_level(root)), "GEFS": gefs.first_hours}[base]
+    values = read(hours, latitude, longitude)
     if base == "ERA5":
         values = np.concatenate([values, era5.gusts(hours, latitude, longitude)[:, None]], axis=1)
     _save(out, hours=hours, values=values)

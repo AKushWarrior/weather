@@ -9,6 +9,8 @@ them into what an airport at the point would have read, and a third into the wea
 3. how a place differs from an airport, learned as ``local`` learns it for the forecasts, at about 12,000 stations in
    mountains, valleys, cities, and suburbs.
 
+NOAA's 3 km model (HRRR) gets the same three, after ``hrrr.Level`` has brought its mean wind to ERA5's.
+
 NOAA's 1 km analysis (AORC) has taken in the stations' readings since 2018 and follows the ground, so it needs only the
 third. ``history`` says which analysis serves which years.
 
@@ -24,7 +26,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import direction, local
+from . import direction, hrrr, local
 from .learn import Batch, _offset_basis
 from .place import Kriging, Sites
 
@@ -41,7 +43,8 @@ _LEAST, _MOST = 0.25, 4.0
 #: By how many mph the gust passes the mean wind when an airport reports none, by analysis: a constant, what a calm adds, and
 #: the shares of the mean wind and of the analysis's gust. ``minutes.fit`` learned them at 661 airports from July 2021 to
 #: June 2024.
-_UNREPORTED = {"ERA5": (0.735, 1.472, 0.129, 0.164), "GEFS": (1.509, 1.664, 0.209, 0.071)}
+_UNREPORTED = {"ERA5": (0.735, 1.472, 0.129, 0.164), "GEFS": (1.509, 1.664, 0.209, 0.071),
+               "HRRR": (1.333, 1.564, 0.159, 0.117)}
 
 
 def grid_of(hours: np.ndarray, speed: np.ndarray) -> Batch:
@@ -246,6 +249,8 @@ class Past:
     local: dict[str, local.Local]
     #: How far the direction in the analysis can be trusted at a place, by the speed of the wind.
     needle: direction.Needle
+    #: What the wind of the analysis is multiplied by before the rest. Only HRRR has one.
+    level: hrrr.Level | None = None
 
     @classmethod
     def fit(cls, airports: Airports | None, sites: Sites, trait: np.ndarray, network: np.ndarray, block: np.ndarray,

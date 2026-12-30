@@ -139,6 +139,33 @@ def analysis(limit: int = 0, early: bool = False):
           f"{sum(d['cpu'] for d in done) / max(len(done), 1):.0f} processor s each, {time.time() - start:.0f} s in all", flush=True)
 
 
+@app.function(image=image, volumes=MOUNT, cpu=4, memory=8192, timeout=3600, retries=2, max_containers=60, region="us-east")
+def level_part(year: int, month: int):
+    from weather import store
+
+    return _timed(store.write_level, year, month)
+
+
+@app.function(image=image, volumes=MOUNT, cpu=4, memory=16384, timeout=3600)
+def merge_level():
+    from weather import store
+
+    volume.reload()
+    done = store.merge_level(ROOT)
+    volume.commit()
+    return done
+
+
+@app.local_entrypoint()
+def levels(last: str = "2026-08"):
+    """What brings the mean wind of each version of HRRR to ERA5's, from August 2014 through the month ``last``."""
+    year, month = (int(x) for x in last.split("-"))
+    asks = [(y, m) for y in range(2014, year + 1) for m in range(1, 13) if (2014, 8) <= (y, m) <= (year, month)]
+    failed = [str(d)[:300] for d in level_part.starmap(asks, return_exceptions=True, order_outputs=False) if isinstance(d, Exception)]
+    print(f"{len(asks) - len(failed)} of {len(asks)} months", *failed[:3], flush=True)
+    print("hours by version", merge_level.remote(), flush=True)
+
+
 @app.function(image=image, volumes=MOUNT, cpu=2, memory=6144, timeout=3600, retries=2, max_containers=60, region="us-east")
 def guess_part(base: str, path: str):
     from weather import store
@@ -156,10 +183,10 @@ def analysis_files(folder: str) -> list[str]:
 
 @app.local_entrypoint()
 def guesses(limit: int = 0):
-    """ERA5 and the first hours of GEFS runs, at the hours and points of both samples of the 1 km analysis. Run ``analysis``
-    first, with and without ``--early``."""
+    """ERA5, HRRR, and the first hours of GEFS runs, at the hours and points of both samples of the 1 km analysis. Run
+    ``analysis`` first, with and without ``--early``, and ``levels``."""
     later = analysis_files.remote("analysis")
-    asks = [("ERA5", p) for p in analysis_files.remote("early") + later] + [("GEFS", p) for p in later]
+    asks = [(base, p) for base in ("ERA5", "HRRR") for p in analysis_files.remote("early") + later] + [("GEFS", p) for p in later]
     done = list(guess_part.starmap(asks[: limit or None], return_exceptions=True, order_outputs=False))
     failed = [str(d)[:300] for d in done if isinstance(d, Exception)]
     print(f"{len(done) - len(failed)} of {len(asks)} parts, {len(failed)} failed", *failed[:3], flush=True)

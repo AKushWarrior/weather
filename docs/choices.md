@@ -112,6 +112,22 @@ to 2.14 mph.
   it closer to the readings at stations left out. In winds of 10 mph or more, that layer made ERA5's direction worse by
   0.5 to 0.7 degrees.
 
+HRRR is an option because of its size: 50 GB for a year, against 1.5 GB for the other sources. I chose how to use it at
+stations left out, in July 2021 to June 2024, and checked the choice in each year from 2014.
+
+- It is read one hour ahead. HRRR's own analysis has taken in airports' readings, which flatters it at an airport. The
+  forecast an hour later has let go of most of that.
+- Its share is 65 percent beside ERA5. The error is flat around that point: at airports the open wind misses by 2.71 mph
+  with a share of 50 percent, 2.70 with 65, and 2.71 with 80.
+- Its wind is brought to ERA5's level in each cell, for each version of HRRR. As published, its second version slowed the
+  mean wind at the typical city monitor by about 10 percent, measured against ERA5, and its third put that back. At one
+  monitor in ten the first of those changes passed 18 percent. Bringing the level to ERA5's costs 0.05 to 0.08 mph at
+  airports, because HRRR's own level holds some true differences between places. With a scale fitted for each station, the
+  wind before that step and the wind after it tie.
+- AORC keeps the larger share of the wind at the place from 2018, and all of the temperature from 2016.
+- AORC stays out of the open wind for the reason above. It would have improved the direction at city monitors by another
+  degree.
+
 ## Where NBM is used instead
 
 `predict` can fall back to a calibrated National Blend of Models (NBM), NOAA's own blend, in lead bands where the model

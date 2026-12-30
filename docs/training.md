@@ -51,12 +51,14 @@ A piece that exists is skipped, so you can run any of these commands again to fi
    modal run --detach jobs/train.py::directions
    ```
 
-7. Read the analyses of past weather at a sample of hours. The first two commands read AORC, and the third reads ERA5 and
-   the first hours of GEFS runs at the same hours:
+7. Read the analyses of past weather at a sample of hours. The first two commands read AORC. The third compares the mean
+   wind of each version of HRRR with ERA5's, cell by cell. The fourth reads ERA5, HRRR, and the first hours of GEFS runs
+   at AORC's hours:
 
    ```bash
    modal run --detach jobs/extract.py::analysis
    modal run --detach jobs/extract.py::analysis --early
+   modal run --detach jobs/extract.py::levels
    modal run --detach jobs/extract.py::guesses
    ```
 
@@ -123,7 +125,7 @@ The files go to the `release` folder of the volume:
 | `pooled-1.npz` | The shared model and its scores | `train_weather_model` |
 | `atlas-1.npz` | The relief map | `train_weather_model` |
 | `past-1999-1.npz` and 12 more | The models for past issue times | `forecast_historical` |
-| `history-1.npz` | The corrections of past weather | `history` |
+| `history-2.npz` | The corrections of past weather | `history` |
 
 To use a store on your own disk, copy the volume and pass its folder:
 

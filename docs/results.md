@@ -258,6 +258,29 @@ at 10 mph or more.
 | Open wind direction | ERA5 | 18.6 | not measured | not measured |
 | Open wind direction | GEFS, first hours | 18.7 | not measured | not measured |
 
+With `hrrr=True`, HRRR joins the other sources from August 2014 on. The next table compares that with the default at the
+same stations and hours. Each period has its own mix of sources, and every mix was scored in July 2021 to June 2024. The
+rows for direction cover winds of 10 mph or more.
+
+| What | Mix for | Stations | Default | With HRRR | Difference |
+|---|---|---|---|---|---|
+| Open wind speed, mph | All years | Airports | 2.91 | 2.70 | -0.21 [-0.22, -0.21] |
+| Open wind gust, mph | All years | Airports | 3.46 | 3.19 | -0.27 [-0.31, -0.22] |
+| Open wind direction, degrees | All years | Airports | 18.6 | 15.5 | -3.2 [-3.4, -2.9] |
+| Temperature, °F | Through 2015 | Mounted to a standard | 3.22 | 2.65 | -0.57 [-0.61, -0.54] |
+| Temperature, °F | Through 2015 | City air monitors | 2.54 | 2.02 | -0.52 [-0.54, -0.50] |
+| Wind speed, mph | Through 2017 | Mounted to a standard | 2.64 | 2.46 | -0.18 [-0.19, -0.18] |
+| Wind speed, mph | Through 2017 | City air monitors | 2.08 | 1.92 | -0.16 [-0.17, -0.15] |
+| Wind speed, mph | From 2018 | Mounted to a standard | 2.12 | 2.14 | 0.03 [0.02, 0.03] |
+| Wind speed, mph | From 2018 | City air monitors | 1.89 | 1.77 | -0.12 [-0.13, -0.12] |
+| Wind direction, degrees | Through 2017 | Mounted to a standard | 25.4 | 21.3 | -4.0 [-4.3, -3.8] |
+| Wind direction, degrees | Through 2017 | City air monitors | 18.8 | 13.6 | -5.2 [-5.8, -4.7] |
+| Wind direction, degrees | From 2018 | Mounted to a standard | 21.5 | 20.7 | -0.8 [-0.9, -0.7] |
+| Wind direction, degrees | From 2018 | City air monitors | 13.9 | 12.9 | -1.0 [-1.1, -0.9] |
+
+HRRR has improved since 2014, so its earlier years gain less. At airports left out, the open wind's miss falls by 0.08 to
+0.14 mph in 2014 to 2019, and its direction by 1.2 to 2.2 degrees.
+
 Three things make these errors look different from what your place will have:
 
 - AORC takes in airports' readings, so its error at airports is flattered. City air monitors are the fairer test.

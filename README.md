@@ -34,7 +34,7 @@ pip install https://github.com/AKushWarrior/weather/archive/refs/heads/main.zip
 
 The first call downloads the shared model and a relief map of the country (96 MB together) to `~/.cache/weather`. To
 keep them elsewhere, set the `WEATHER_CACHE` environment variable. A forecast from a past date downloads the version of
-the model for that date, 14 to 28 MB, and past weather needs another 19 MB.
+the model for that date, 14 to 28 MB, and past weather needs another 39 MB.
 
 The files that the first call downloads aren't published yet, and until they are, it stops with an error. The
 [guide to training](docs/training.md) shows how to build them yourself.
@@ -115,6 +115,11 @@ With `gusts=True`, `open_wind_gust` is the highest wind over open ground in the 
 `uncorrected_wind_gust` is the gust as the source gives it. Gusts are read only when you ask for them, because their
 files are large. A year takes about 1.5 GB of transfer however many places you have, and 16 GB more with gusts, so ask
 for the hours you need.
+
+With `hrrr=True`, hours from August 2014 on also draw on NOAA's 3 km forecast for the hour ahead. The wind gains most. At
+the same city monitors, its direction misses by 14 degrees in place of 19 through 2017, and by 13 in place of 14 from
+2018. The open wind's speed at airports misses by 2.7 mph in place of 2.9. Each hour you ask for takes about 6 MB, and a
+full year about 50 GB.
 
 ## Two winds
 
