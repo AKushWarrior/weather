@@ -398,7 +398,8 @@ def build_places(root: str | Path, year: int, width: int = 3) -> str:
                 "lead": np.full(len(who), lead, np.int16), **columns,
                 "y_t": (seen["t"].cast(pl.Float64) * 1.8 + 32).cast(pl.Float32),
                 "y_wind": (seen["wind"].cast(pl.Float64) * MPH).cast(pl.Float32),
-            }).fill_null(float("nan")).filter(pl.col("t").is_finite(), pl.col("speed").is_finite()))
+            }).with_columns(pl.col("y_t", "y_wind").fill_null(float("nan"))).filter(
+                pl.col("t").is_finite(), pl.col("speed").is_finite()))
     if not frames:
         return f"places {year}: none"
     pl.concat(frames).write_parquet(root / "cases" / f"places_{year}.parquet", compression="zstd")
