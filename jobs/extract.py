@@ -87,6 +87,65 @@ def atlas_part(season: int, part: int, hours: list):
     return _timed(store.write_atlas, season, part, hours)
 
 
+@app.function(image=image, volumes=MOUNT, cpu=4, memory=12288, timeout=3600, retries=2, max_containers=60, region="us-east")
+def bend_part(part: int, hours: list):
+    from weather import store
+
+    return _timed(store.write_bend, part, hours)
+
+
+@app.function(image=image, volumes=MOUNT, cpu=8, memory=32768, timeout=3600)
+def merge_bend():
+    from weather import store
+
+    volume.reload()
+    done = store.merge_bend(ROOT)
+    volume.commit()
+    return done
+
+
+@app.function(image=image, volumes=MOUNT, cpu=4, memory=8192, timeout=3600, retries=2, max_containers=60, region="us-east")
+def analysis_part(year: int, block: int, hours: list, folder: str = "analysis"):
+    from weather import store
+
+    return _timed(store.write_analysis, year, block, hours, folder)
+
+
+@app.local_entrypoint()
+def analysis(limit: int = 0, early: bool = False):
+    """NOAA's 1 km analysis at every station and place, at the hours the places are read, or at hours from 1999 to 2019."""
+    import time
+
+    from weather import store
+
+    start = time.time()
+    asks = [(*part, "early") for part in store.early_parts()] if early else store.analysis_parts()
+    done, failed = [], 0
+    for r in analysis_part.starmap(asks[: limit or None], return_exceptions=True, order_outputs=False):
+        if isinstance(r, Exception):
+            failed += 1
+            print(f"analysis failed: {str(r)[:300]}", flush=True)
+        else:
+            done.append(r)
+    print(f"{len(done)} of {len(asks)} parts, {failed} failed, {sum(d['wall'] for d in done) / max(len(done), 1):.0f} s and "
+          f"{sum(d['cpu'] for d in done) / max(len(done), 1):.0f} processor s each, {time.time() - start:.0f} s in all", flush=True)
+
+
+@app.local_entrypoint()
+def bend():
+    """What the ground does to the wind at each cell of URMA."""
+    import time
+
+    from weather import store
+
+    start, hours = time.time(), store.bend_hours()
+    asks = [(k, hours[i : i + 24]) for k, i in enumerate(range(0, len(hours), 24))]
+    for done in bend_part.starmap(asks, return_exceptions=True, order_outputs=False):
+        if isinstance(done, Exception):
+            print(f"bend failed: {str(done)[:300]}", flush=True)
+    print(merge_bend.remote(), f"{time.time() - start:.0f} s", flush=True)
+
+
 # EPA serves each year as one file, slowly, so few are asked for at once.
 @app.function(image=image, volumes=MOUNT, cpu=2, memory=32768, timeout=3600, retries=2, max_containers=4)
 def monitors(year: int):

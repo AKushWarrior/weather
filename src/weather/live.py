@@ -71,8 +71,8 @@ def check_version(run: datetime, sampler: Sampler, trained: np.ndarray) -> None:
                            "weather trained on the new model.")
 
 
-def _from_nws(icao: str, start: datetime, end: datetime) -> list[tuple[datetime, int, float, float]]:
-    """``(time, rank, temperature, wind)`` for each report, in degrees Celsius and m/s."""
+def _from_nws(icao: str, start: datetime, end: datetime) -> list[tuple[datetime, int, float, float, float]]:
+    """``(time, rank, temperature, wind, direction)`` for each report, in degrees Celsius, m/s, and degrees."""
     url = f"{NWS}/stations/{icao}/observations?start={start:%Y-%m-%dT%H:%M:%SZ}&end={end:%Y-%m-%dT%H:%M:%SZ}"
     try:
         body = json.loads(net.get(url, headers={"Accept": "application/geo+json"}))
@@ -90,17 +90,19 @@ def _from_nws(icao: str, start: datetime, end: datetime) -> list[tuple[datetime,
         at = datetime.fromisoformat(p["timestamp"]).astimezone(UTC).replace(tzinfo=None)
         raw = p.get("rawMessage") or ""
         rank = 0 if raw.startswith("METAR") else 2 if raw.startswith("SPECI") else 1
-        out.append((at, rank, value("temperature", 1.0), value("windSpeed", 1 / 3.6)))
+        speed, turned = value("windSpeed", 1 / 3.6), value("windDirection", 1.0)
+        # A calm wind is reported as coming from 0 degrees, and north as 360.
+        out.append((at, rank, value("temperature", 1.0), speed, turned if 0 < turned <= 360 else float("nan")))
     return out
 
 
 def readings(table, which: np.ndarray, first: datetime, hours: int) -> np.ndarray:
-    """``(hours, 2, stations)`` of temperature (degrees Fahrenheit) and wind (mph) at whole hours from ``first``.
+    """``(hours, 3, stations)`` of temperature (degrees Fahrenheit), wind (mph), and direction at whole hours from ``first``.
 
     Only the stations at the positions ``which`` are read, and the rest are missing. A report belongs to an hour by the
     rule of ``stations.hourly``.
     """
-    out = np.full((hours, 2, len(table)), np.nan, dtype=np.float32)
+    out = np.full((hours, 3, len(table)), np.nan, dtype=np.float32)
     if now() - first < timedelta(days=_NWS_DAYS):
         ends = first + timedelta(hours=hours - 1, minutes=10)
         names = [table["icao"][int(i)] for i in which]
@@ -109,33 +111,36 @@ def readings(table, which: np.ndarray, first: datetime, hours: int) -> np.ndarra
             for i, reports in zip(which, found):
                 for h in range(hours):
                     at = first + timedelta(hours=h)
-                    near = [(rank, abs(t - at), temperature, wind) for t, rank, temperature, wind in reports
+                    near = [(rank, abs(t - at), *values) for t, rank, *values in reports
                             if -timedelta(minutes=20) <= t - at <= timedelta(minutes=10)]
-                    for k in (0, 1):
+                    # The direction comes from the report that gave the speed.
+                    for k, fields in ((0, (0,)), (1, (1, 2))):
                         good = [r for r in sorted(near, key=lambda r: r[:2]) if np.isfinite(r[2 + k])]
-                        if good:
-                            out[h, k, i] = good[0][2 + k]
+                        for field in fields if good else ():
+                            out[h, field, i] = good[0][2 + field]
     else:
         held = stations.read_year([table["id"][int(i)] for i in which], first.year).astype(np.float32)
         held[held == stations.MISSING] = np.nan
         at = int((first - datetime(first.year, 1, 1)) / timedelta(hours=1))
-        block = held[at : at + hours, :2] / stations.SCALE
-        out[np.ix_(range(len(block)), (0, 1), which)] = block
+        block = held[at : at + hours, [0, 1, 3]] / stations.SCALE
+        out[np.ix_(range(len(block)), (0, 1, 2), which)] = block
     out[:, 0] = out[:, 0] * 1.8 + 32
     out[:, 1] *= cases.MPH
     return out
 
 
-def blend(run: datetime, table, steps: np.ndarray, first: int, last: int, width: int) -> tuple[np.ndarray, np.ndarray]:
-    """``cases.blend_windows`` at every station for the newest NBM run a caller has, and that run's ``drift.contrast``.
-    Both are missing without a run."""
+def blend(run: datetime, table, steps: np.ndarray, first: int, last: int, width: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``cases.blend_windows`` at every station for the newest NBM run a caller has, that run's ``drift.contrast``, and its
+    ``cases.blend_vectors``. All are missing without a run."""
     try:
         used, hours, values = nbm.newest(store.nbm_run(run), table["icao"].to_list())
     except net.NotFound:
         return (np.full((last - first + 1, len(cases.BLEND), len(table)), np.nan, dtype=np.float32),
-                np.full((drift.SPANS, len(drift.CHANNELS)), np.nan))
+                np.full((drift.SPANS, len(drift.CHANNELS)), np.nan),
+                np.full((2, last - first + 1, len(table)), np.nan, dtype=np.float32))
     hours, values = hours + int((used - run) / timedelta(hours=1)), values.astype(np.float32)
     forecast = cases.forecast_windows(steps, first, last, width)
     keep = cases.usable(table)
     return (cases.blend_windows(hours, values, steps, forecast, first, last, width),
-            drift.contrast(run, hours, values[:, :, keep], steps[:, :, keep]))
+            drift.contrast(run, hours, values[:, :, keep], steps[:, :, keep]),
+            cases.blend_vectors(hours, values, steps, forecast, first, last, width))

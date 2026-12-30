@@ -95,10 +95,13 @@ class Kriging:
 
     @classmethod
     def fit(cls, sites: Sites, values: np.ndarray, noise: np.ndarray | None = None, order: int = 2,
-            most: int = 900, seed: int = 0) -> Kriging:
+            most: int = 900, seed: int = 0, sized: bool = False) -> Kriging:
         """Fit the kernel by maximum likelihood, on at most ``most`` stations, and then hold every station.
 
-        ``noise`` is the sampling variance of each value, in the values' own units squared.
+        ``noise`` is the sampling variance of each value, in the values' own units squared. The size of what is interpolated
+        is worked out along the way, and the noise is then taken as a share of the values' variance. ``sized`` searches for
+        the size too and holds the noise to its units. It matters where the noise is small and uneven: without it, a long
+        reach and a large size can pass a station's own effect off as noise.
         """
         values = np.asarray(values, dtype=float)
         values = values[:, None] if values.ndim == 1 else values
@@ -115,8 +118,9 @@ class Kriging:
 
         def cost(theta: np.ndarray) -> float:
             reach, height, own = np.exp(theta[0]), np.exp(theta[1]), 1 / (1 + np.exp(-theta[2]))
+            size = np.exp(theta[3]) if sized else 1.0
             kernel = (1 - own) * np.exp(-away / reach - climb / height)
-            kernel[np.diag_indices_from(kernel)] += own + relative[pick] + 1e-6
+            kernel[np.diag_indices_from(kernel)] += own + relative[pick] / size + 1e-6
             try:
                 factor = cho_factor(kernel, lower=True, check_finite=False)
             except np.linalg.LinAlgError:
@@ -127,15 +131,20 @@ class Kriging:
             rest = ((z - x @ beta) * (kz - kx @ beta)).sum(0) / (len(z) - x.shape[1])
             half_log = np.log(np.diag(factor[0])).sum() + 0.5 * np.linalg.slogdet(inner)[1]
             # Mild priors keep a kernel that the data cannot see from running off to nothing or to everything.
-            prior = 0.5 * (((theta - start) / np.array([1.5, 1.5, 2.0])) ** 2).sum()
+            prior = 0.5 * (((theta - start) / np.array([1.5, 1.5, 2.0, 1.0])[: len(theta)]) ** 2).sum()
+            if sized:
+                return z.shape[1] * (half_log + 0.5 * (len(z) - x.shape[1]) * np.log(size)) + (
+                    0.5 * (len(z) - x.shape[1]) * rest.sum() / size) + prior
             return z.shape[1] * half_log + 0.5 * (len(z) - x.shape[1]) * np.log(rest).sum() + prior
 
-        start = np.array([np.log(150.0), np.log(500.0), 0.0])
+        start = np.array([np.log(150.0), np.log(500.0), 0.0, 0.0][: 4 if sized else 3])
         # The search is told how far to step first. Left alone it takes a step of nothing from a start of zero.
-        simplex = start + np.array([[0, 0, 0], [0.8, 0, 0], [0, 0.8, 0], [0, 0, -1.5]])
-        best = minimize(cost, start, method="Nelder-Mead", bounds=_RANGE,
-                        options={"xatol": 0.03, "fatol": 0.1, "maxiter": 120, "initial_simplex": simplex}).x
+        steps = np.diag([0.8, 0.8, -1.5, -0.4][: len(start)])
+        simplex = start + np.concatenate([np.zeros((1, len(start))), steps])
+        best = minimize(cost, start, method="Nelder-Mead", bounds=[*_RANGE, (-3.0, 3.0)][: len(start)],
+                        options={"xatol": 0.03, "fatol": 0.1, "maxiter": 200 if sized else 120, "initial_simplex": simplex}).x
         reach, height, own = float(np.exp(best[0])), float(np.exp(best[1])), float(1 / (1 + np.exp(-best[2])))
+        relative = relative / np.exp(best[3]) if sized else relative
         made = cls(sites, order, reach, height, own, relative, values, spread)
         inverse = made._projected()
         rest = values * (inverse @ values)

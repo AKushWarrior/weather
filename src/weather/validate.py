@@ -6,22 +6,25 @@ in one week shares the same weather, and an interval that counted cases would be
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 
-from . import cases, climate, dist, drift, learn, local, store, tune, urma
+from . import cases, direction, dist, drift, files, learn, local, past, store, tune, urma
 from .cases import BAND_NAMES, usable
 from .config import TrainConfig
 from .learn import AWAY, OWN, Batch, Network
-from .place import Sites
+from .place import Kriging, Sites
 from .store import PLACE_LEAD
 
 SEASON_START = 7  # A season runs from July 1, which keeps each winter whole.
-UNITS = {"t": "deg F", "wind": "mph", "wet": "nats"}
+#: The speed, in mph, from which a forecast wind counts as windy.
+WINDY = 10.0
+UNITS = {"t": "deg F", "wind": "mph", "wet": "nats", "direction": "degrees"}
 #: In order: each is one step richer than the one before it, except that NBM stands beside the ladder. ``nbm`` is the
 #: station's own bulletin, corrected. ``nbm_carried`` is what a point without a bulletin gets from those around it.
 METHODS = ("climatology", "gefs_raw", "nbm", "nbm_carried", "stage_1", "stage_2", "stage_3", "stage_4", "model")
@@ -61,9 +64,9 @@ def clusters(table: pl.DataFrame, share: float, seed: int) -> np.ndarray:
 
 
 def load(root: str | Path, kind: str, years: list[int], keep: np.ndarray, runs: np.ndarray, first: int, last: int,
-         share: float = 1.0, seed: int = 0) -> Batch:
+         share: float = 1.0, seed: int = 0, vectors: bool = False) -> Batch:
     """Cases whose run started in ``[first, last)``. ``keep`` marks the stations wanted, and ``runs`` is the sorted
-    run times that ``Batch.run`` points into."""
+    run times that ``Batch.run`` points into. With ``vectors``, the columns of ``cases.build_direction`` come too."""
     place = np.full(len(keep), -1, np.int32)
     place[keep] = np.arange(keep.sum())
     parts = []
@@ -71,7 +74,12 @@ def load(root: str | Path, kind: str, years: list[int], keep: np.ndarray, runs: 
         path = Path(root) / "cases" / f"{kind}_{year}.parquet"
         if not path.exists():
             continue
-        frame = pl.scan_parquet(path).filter(pl.col("init") >= first, pl.col("init") < last).collect()
+        frame = pl.scan_parquet(path)
+        if vectors:
+            # Both files hold the same rows in the same order.
+            beside = pl.scan_parquet(path.with_name(f"{kind}_{year}_direction.parquet")).drop("station", "init", "lead")
+            frame = pl.concat([frame, beside], how="horizontal")
+        frame = frame.filter(pl.col("init") >= first, pl.col("init") < last).collect()
         frame = frame.filter(pl.Series(place[frame["station"].to_numpy()] >= 0))
         if share < 1:
             frame = frame.filter(pl.Series(np.random.default_rng([seed, year]).random(frame.height) < share))
@@ -82,13 +90,14 @@ def load(root: str | Path, kind: str, years: list[int], keep: np.ndarray, runs: 
     return Batch(columns, point, np.zeros(len(point), np.int8), np.searchsorted(runs, columns["init"]))
 
 
-def load_state(root: str | Path, kinds: dict[str, list[int]], keep: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """``(runs, state)``: sorted run times and ``(runs, stations, cases.STATE)``."""
+def load_state(root: str | Path, kinds: dict[str, list[int]], keep: np.ndarray, end: str = "state") -> tuple[np.ndarray, np.ndarray]:
+    """``(runs, state)``: sorted run times and ``(runs, stations, cases.STATE)``, or ``direction.GAPS`` where ``end`` is
+    ``direction_state``."""
     times, out = [], []
     for kind, years in kinds.items():
         parts = []
         for year in years:
-            path = Path(root) / "cases" / f"{kind}_{year}_state.npz"
+            path = Path(root) / "cases" / f"{kind}_{year}_{end}.npz"
             if path.exists():
                 with np.load(path) as held:
                     parts.append((held["init"], held["gap"]))
@@ -117,13 +126,17 @@ def settled(batch: Batch, found: drift.Drift, contrasts: tuple[np.ndarray, np.nd
     return batch
 
 
-def load_tallies(root: str | Path, years: list[int], keep: np.ndarray) -> dict[str, np.ndarray]:
+def load_tallies(root: str | Path, years: list[int], keep: np.ndarray, end: str = "") -> dict[str, np.ndarray]:
     total: dict[str, np.ndarray] = {}
     for year in years:
-        with np.load(Path(root) / "tally" / f"{year}.npz") as held:
-            for name in climate.VARIABLES:
+        with np.load(Path(root) / "tally" / f"{year}{end}.npz") as held:
+            for name in held.files:
                 total[name] = total.get(name, 0) + held[name][:, :, keep].astype(float)
     return total
+
+
+def load_bend(root: str | Path) -> np.ndarray:
+    return np.load(Path(root) / "bend.npy", mmap_mode="r")
 
 
 def assign(batch: Batch, seed: int) -> Batch:
@@ -250,6 +263,50 @@ def summary(sums: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def direction_experiment(root: str | Path, config: TrainConfig, test: tuple[int, int], share: float = 1.0,
+                         past_share: float = 0.5, log=print) -> tuple[direction.Compass, pl.DataFrame]:
+    """``experiment`` for wind direction, with the same stations left out and the same seasons."""
+    table = pl.read_parquet(Path(root) / "stations.parquet")
+    keep = usable(table)
+    table = table.filter(pl.Series(keep))
+    hidden = clusters(table, config.unseen, config.seed)
+    begin, end = season_start(test[0]), season_start(test[1] + 1)
+    cutoff, last = begin - 24 * config.gap_days, datetime.fromtimestamp(begin * 3600).year
+    kinds = {"reforecast": list(range(2000, 2020)), "operational": list(range(2020, test[1] + 2))}
+    runs, state = load_state(root, kinds, keep, "direction_state")
+    contrasts = load_contrasts(root, kinds["operational"])
+    before = contrasts[0] < cutoff
+    revised = drift.Drift.fit(contrasts[0][before], contrasts[1][before])
+    trained = lambda b: b[~hidden[b.point]]
+    past = trained(load(root, "reforecast", kinds["reforecast"], keep, runs, 0, cutoff, past_share, 1, True))
+    past = direction.name_outcome(assign(past, 3))
+    recent = trained(load(root, "operational", list(range(2020, last + 1)), keep, runs, 0, cutoff, share, 2, True))
+    recent = direction.read_by_mode(assign(settled(recent, revised, contrasts), 4))
+    near, late = split_late(recent.frame["init"], cutoff, config.gap_days)
+    recent, late = recent[near], late[near]
+    log(f"direction: {len(past):,} reforecast and {len(recent):,} operational cases")
+    tallies = load_tallies(root, list(range(2000, last)), keep, "_direction")
+    fitted, known = direction.train(learn.Ground.of(table, load_bend(root)), np.flatnonzero(~hidden), past, recent, state, tallies, late, config, log)
+    checked = settled(load(root, "operational", list(range(last, test[1] + 2)), keep, runs, begin, end, 1.0, vectors=True), revised, contrasts)
+    checked.mode = np.where(hidden[checked.point], AWAY, OWN).astype(np.int8)
+    checked = direction.read_by_mode(learn.read_by_mode(checked))
+    checked = checked[np.isfinite(checked.frame["y_direction"])]
+    group = np.where(hidden[checked.point], "unseen", "seen")
+    made = direction.forecasts(fitted, checked, known)
+    log(f"direction: scored {len(checked):,} cases")
+    return fitted, by_strength(checked, group, made)
+
+
+def by_strength(batch: Batch, group: np.ndarray, made: dict[str, dict]) -> pl.DataFrame:
+    """The sums of direction, and again as ``windy_direction`` for the cases GEFS forecast a wind of at least ``WINDY`` for.
+    A light wind has no steady direction, and hides what the forecasts are worth when direction matters. The split is by the
+    forecast, because one by the outcome would favor whoever forecast it."""
+    windy = batch.frame["speed"] >= WINDY
+    some = {name: {k: np.where(windy, v, np.nan) for k, v in held.items()} for name, held in made.items()}
+    return pl.concat([tabulate("direction", batch, group, made),
+                      tabulate("direction", batch, group, some).with_columns(variable=pl.lit("windy_direction"))])
+
+
 def experiment(root: str | Path, config: TrainConfig, test: tuple[int, int], variables=learn.VARIABLES,
                share: float = 1.0, past_share: float = 0.5, log=print) -> tuple[learn.Pooled, pl.DataFrame]:
     """Train on every season before the first of ``test`` and score through the last of them.
@@ -296,9 +353,8 @@ def _nearest(to: Sites, held: Sites) -> np.ndarray:
     return np.concatenate([to[i : i + 1000].distance(held).argmin(1) for i in range(0, len(to), 1000)])
 
 
-def _joined(parts: list[Batch], shifts: list[int]) -> Batch:
+def _joined(parts: list[Batch], shifts: list[int], names: tuple[str, ...] = ("init", "lead", "speed", "y_t", "y_wind")) -> Batch:
     """Several batches as one, where the points of each are numbered from its shift."""
-    names = ("init", "lead", "speed", "y_t", "y_wind")
     return Batch({k: np.concatenate([b.frame[k] for b in parts]) for k in names},
                  np.concatenate([b.point + shift for b, shift in zip(parts, shifts)]),
                  np.concatenate([b.mode for b in parts]), np.concatenate([b.run for b in parts]))
@@ -438,6 +494,251 @@ def local_experiment(root: str | Path, pooled: learn.Pooled, config: TrainConfig
     return made, pl.concat(out).join(describe.with_columns(pl.col("place").cast(out[0]["place"].dtype)), on="place"), studied
 
 
+@dataclass
+class Vaned:
+    """``Apart`` for wind direction: the airports and every place, each forecast as if it had no vane."""
+
+    root: Path
+    fitted: direction.Compass
+    keep: np.ndarray
+    sets: list[str]
+    first: list[int]
+    ground: learn.Ground
+    trait: np.ndarray
+    network: np.ndarray
+    block: np.ndarray
+    unseen: np.ndarray
+    years: list[int]
+    runs: np.ndarray
+    contrasts: tuple[np.ndarray, np.ndarray]
+    revised: drift.Drift
+    known: direction.Known
+
+    @classmethod
+    def of(cls, root: str | Path, fitted: direction.Compass, config: TrainConfig, last: int, share: float, before: int) -> Vaned:
+        """``share`` of the clusters are marked unseen, as in ``Apart.of``. NBM's drift is learned from runs before ``before``."""
+        root = Path(root)
+        every = pl.read_parquet(root / "stations.parquet")
+        keep = usable(every)
+        table = every.filter(pl.Series(keep))
+        hidden, number = clusters(table, share, config.seed), cluster_numbers(table, config.seed)
+        sets = ["airports", *(s for s in store.PLACE_SETS if (root / f"{s}.parquet").exists())]
+        tables = [table.with_columns(network=pl.lit(local.AT_AIRPORTS)), *(pl.read_parquet(root / f"{s}.parquet") for s in sets[1:])]
+        both = pl.concat(tables, how="diagonal")
+        ground, m = learn.Ground.of(both, load_bend(root)), len(table)
+        near = np.concatenate([np.arange(m), _nearest(ground.sites[np.arange(m, len(both))], Sites.of(table))])
+        years = list(range(2020, last + 1))
+        runs, state = load_state(root, {"operational": years}, keep, "direction_state")
+        index = np.concatenate([np.where(hidden, -1, np.arange(m)), np.full(len(both) - m, -1)])
+        known = fitted.know(ground, index, fitted.messenger.carry(state, ground.sites, index))
+        contrasts = load_contrasts(root, years)
+        revised = drift.Drift.fit(*(c[contrasts[0] < before] for c in contrasts))
+        return cls(root, fitted, keep, sets, np.cumsum([0, *(len(t) for t in tables[:-1])]).tolist(), ground,
+                   local.traits(both, _stands_out(root, ground.sites))[0], np.array(both["network"].to_list(), dtype=object),
+                   number[near], hidden[near], years, runs, contrasts, revised, known)
+
+    def read(self, begin: int, end: int, share: float) -> tuple[Batch, np.ndarray, np.ndarray]:
+        """Cases one to three days ahead, with the center and the certainty of the forecast for each."""
+        parts, ends = [], [*self.first[1:], len(self.ground.sites)]
+        for k, name in enumerate(self.sets):
+            batch = load(self.root, "operational" if k == 0 else name, self.years,
+                         self.keep if k == 0 else np.ones(ends[k] - self.first[k], bool), self.runs, begin, end, share, 5 + k, True)
+            batch = batch[(batch.frame["lead"] <= PLACE_LEAD) & np.isfinite(batch.frame["y_x"])]
+            f = batch.frame
+            if k == 0:
+                for near_name, far_name in (*zip(cases.BLEND, cases.FAR), ("nbm_x", "far_x"), ("nbm_y", "far_y")):
+                    f[near_name] = f.pop(far_name)
+            batch = settled(batch, self.revised, self.contrasts)
+            f["nbm_direction"] = np.where(np.isfinite(f["nbm_wind"] + f["nbm_wind_sd"]),
+                                          direction.degrees(np.stack([f["nbm_x"], f["nbm_y"]])), np.nan)
+            batch.mode[:] = AWAY
+            parts.append(direction.name_outcome(batch))
+        whole = _joined(parts, self.first, tuple(n for n in parts[0].frame if all(n in p.frame for p in parts)))
+        return whole, *direction.middle(self.fitted, whole, self.known)
+
+    def fit(self, end: int, share: float, log=print) -> direction.Setting:
+        batch, center, sure = self.read(0, end, share)
+        some = np.flatnonzero(~self.unseen[batch.point])
+        log(f"direction: {len(some):,} cases to learn places from")
+        return direction.Setting.fit(batch[some], (direction.concentration(sure) * center)[:, some], direction.outcome(batch, some),
+                                     self.ground.sites, self.trait, self.block, log)
+
+
+def local_direction_experiment(root: str | Path, fitted: direction.Compass, config: TrainConfig, test: tuple[int, int],
+                               share: float = 1.0, log=print) -> tuple[direction.Setting, pl.DataFrame, dict]:
+    """``local_experiment`` for wind direction. What a place does to the wind is learned from the airports and every place
+    with a vane, and carried between them."""
+    begin, end = season_start(test[0]), season_start(test[1] + 1)
+    held = Vaned.of(root, fitted, config, test[1] + 1, config.unseen, begin - 24 * config.gap_days)
+    fitted.apart = made = held.fit(begin - 24 * config.gap_days, share, log)
+    checked, center, sure = held.read(begin, end, 1.0)
+    truth = direction.outcome(checked, np.arange(len(checked)))
+    names, lead = np.array(local.KINDS)[local.kind_of(held.network)], checked.frame["lead"]
+    out = []
+    there = direction.set_down(fitted, checked, held.ground.sites, held.trait, center, sure)
+    for method, (at, wide), families in (("pooled", (center, sure), direction.families(fitted, lead, checked.mode)),
+                                         ("bare", there, direction.near_by(fitted, lead))):
+        said = {k: np.empty(len(checked)) for k in ("score", "error", "inside", "lean")}
+        miss = direction.off(at, truth)
+        for rows, family in families:
+            for part in np.array_split(rows, max(1, len(rows) // 200_000)):
+                said["score"][part] = family.score(wide[part], miss[part])
+                said["inside"][part] = family.share(wide[part], miss[part]) <= 0.8
+        said["error"], said["lean"] = np.degrees(np.abs(miss)), np.sin(miss)
+        frame = pl.DataFrame({"week": checked.frame["init"] // 168, "place": checked.point, **said})
+        out.append(frame.group_by("week", "place").agg(pl.len().alias("n"), pl.col("score", "error", "lean", "inside").sum())
+                   .with_columns(method=pl.lit(method), variable=pl.lit("direction")))
+    describe = pl.DataFrame({"place": np.arange(len(names)), "kind": names, "network": held.network.astype(str),
+                             "group": np.where(held.unseen, "unseen", "seen")})
+    studied = {"stations": made.effects.stations, "axes": made.effects.axes.values, "pushes": made.effects.pushes.values,
+               "network": held.network.astype(str)}
+    return made, pl.concat(out).join(describe.with_columns(pl.col("place").cast(out[0]["place"].dtype)), on="place"), studied
+
+
+def history_experiment(root: str | Path, config: TrainConfig, test: tuple[int, int], log=print) -> tuple[dict, pl.DataFrame]:
+    """Correct the 1 km analysis as learned before July 1 of the first test year, and compare it with readings through June
+    of the year after the last, at stations left out. Airports in the hidden clusters, and the places nearest them, are
+    unseen: none of their readings enters."""
+    root = Path(root)
+    every = pl.read_parquet(root / "stations.parquet")
+    keep = usable(every)
+    table = every.filter(pl.Series(keep))
+    hidden, number = clusters(table, config.unseen, config.seed), cluster_numbers(table, config.seed)
+    tables = [table.with_columns(network=pl.lit(local.AT_AIRPORTS)), *(pl.read_parquet(root / f"{s}.parquet") for s in store.PLACE_SETS)]
+    both = pl.concat(tables, how="diagonal")
+    sites, m = Sites.of(both), len(table)
+    near = np.concatenate([np.arange(m), _nearest(sites[np.arange(m, len(both))], Sites.of(table))])
+    unseen, block, network = hidden[near], number[near], np.array(both["network"].to_list(), dtype=object)
+    begin, end = season_start(test[0]), season_start(test[1] + 1)
+    parts = sorted((root / "analysis").glob("*.npz"), key=lambda p: tuple(int(x) for x in p.stem.split("_")))
+
+    def read(path: Path) -> tuple[np.ndarray, np.ndarray]:
+        with np.load(path) as part:
+            some, values = part["hours"] < end, part["values"]
+            return part["hours"][some], values[some][:, :, np.concatenate([keep, np.ones(values.shape[2] - len(keep), bool)])]
+
+    with ThreadPoolExecutor(16) as pool:
+        hours, held = (np.concatenate(p) for p in zip(*pool.map(read, parts)))
+    guess = {"t": held[:, 0] * 1.8 + 32, "wind": np.hypot(held[:, 1], held[:, 2]) * cases.MPH,
+             "vector": past.vector_of(held[:, 1], held[:, 2], hours, sites.longitude, None)}
+    seen = _seen_at(root, hours, keep, tables[1:])
+    early, late = np.flatnonzero(hours < begin - 24 * config.gap_days), np.flatnonzero(hours >= begin)
+    log(f"history: {len(early)} hours to learn from and {len(late)} to score, at {m} airports and {len(both) - m} places")
+    everyone, open_ = np.arange(len(both)), np.flatnonzero(~hidden)
+    others = np.setdiff1d(everyone, open_)
+    trait, _ = local.traits(both, _stands_out(root, sites))
+    names = np.array(local.KINDS)[local.kind_of(network)]
+    of = lambda held, v, rows, who: held[v][..., rows, :][..., who]
+    speed, rows, layers = guess["wind"], [], {}
+
+    def add(v: str, name: str, said: np.ndarray) -> None:
+        y = seen[v][..., late, :]
+        if v == "vector":
+            miss = np.degrees(np.abs((np.arctan2(said[0], said[1]) - np.arctan2(y[0], y[1]) + np.pi) % (2 * np.pi) - np.pi))
+            lean, there = miss * 0, np.isfinite(miss) & (np.hypot(*y) > 0)
+        else:
+            lean = said - y
+            miss, there = np.abs(lean), np.isfinite(lean)
+        at, who = np.nonzero(there)
+        windy = (np.hypot(*y) >= WINDY)[there] if v == "vector" else np.zeros(len(at), bool)
+        rows.append(pl.DataFrame({"week": hours[late][at] // 168, "place": who, "score": miss[there].astype(float),
+                                  "lean": lean[there].astype(float), "windy": windy})
+                    .group_by("week", "place", "windy").agg(pl.len().alias("n"), pl.col("score", "lean").sum())
+                    .with_columns(method=pl.lit(name), variable=pl.lit(v)))
+
+    def hourly(v: str, said: np.ndarray) -> np.ndarray:
+        """What the open airports still differ by in the hour, carried to everyone, and to each of them from the rest."""
+        left = seen[v][..., open_] - said[..., open_]
+        some = np.random.default_rng(0).choice(early, min(len(early), 150), replace=False)
+        block = np.concatenate(list(left[:, some])) if v == "vector" else left[some]
+        whole = np.flatnonzero(np.isfinite(block).mean(0) > 0.9)
+        kernel = Kriging.fit(sites[open_[whole]], np.nan_to_num(block[:, whole].T), order=0, most=700)
+        log(f"{v}: the hour's difference reaches {kernel.reach:.0f} km with {kernel.own:.2f} its own")
+        out = said[..., late, :].copy()
+        out[..., others] += past.carry_hours(left[..., late, :], kernel, sites[open_], sites[others])
+        out[..., open_] += past.without_own(left[..., late, :], kernel, sites[open_])
+        return out
+
+    for v in local.VARIABLES:
+        y, where = seen[v][early], guess[v][early]
+        batch = past.grid_of(hours[early], speed[early])
+        good = np.flatnonzero((np.isfinite(y) & np.isfinite(where)).ravel() & ~unseen[batch.point])
+        some = batch[good]
+        scale = np.full(len(good), float(np.nanstd((y - where).ravel()[good])))
+        given = (some, y.ravel()[good].astype(float), where.ravel()[good].astype(float), scale)
+        layers[v] = local.fit(v, local.Lessons.of(v, *given, sites.longitude), *given, sites, trait, network, block, log)
+        surface = layers[v].surface
+        place = surface.at(sites, trait, network == local.AT_AIRPORTS)
+        said = past.usual(v, guess[v], hours, speed, sites.longitude, place)
+        add(v, "analysis", guess[v][late])
+        add(v, "local", said[late])
+        add(v, "habit", past.usual(v, guess[v][late], hours[late], speed[late], sites.longitude, place + surface.habits(network)))
+        add(v, "local_hour", hourly(v, said))
+    v = "vector"
+    add(v, "analysis", guess[v][:, late])
+    for name, some in (("airports", open_), ("everywhere", np.flatnonzero(~unseen))):
+        who, value, noise = past.lessons(v, of(guess, v, early, some), of(seen, v, early, some), hours[early], speed[early][:, some],
+                                         sites.longitude[some])
+        kernel = Kriging.fit(sites[some[who]], value, noise, order=1, sized=True)
+        log(f"{v} {name}: {len(who)} stations, reach {kernel.reach:.0f} km with {kernel.own:.2f} its own")
+        spot = np.full(len(both), -1)
+        spot[some[who]] = np.arange(len(who))
+        full = np.empty((len(both), value.shape[1]))
+        full[spot < 0] = kernel.weights(sites[np.flatnonzero(spot < 0)])[0] @ kernel.values
+        full[some[who]] = kernel.leave_one_out()[0] @ kernel.values
+        said = past.usual(v, guess[v], hours, speed, sites.longitude, full)
+        add(v, name, said[:, late])
+        if name == "airports":
+            add(v, "airports_hour", hourly(v, said))
+    batch, flat = past.grid_of(hours, speed), guess[v].reshape(2, -1)
+    came = seen[v].reshape(2, -1)
+    calm = np.hypot(*came) > 0
+    learnt = np.flatnonzero(np.isfinite(came + flat).all(0) & calm & np.repeat(np.isin(np.arange(len(hours)), early), len(both))
+                            & ~unseen[batch.point])
+    batch.mode[:] = AWAY
+    truth = direction.unit(came[:, learnt].astype(float))
+    airport = np.flatnonzero(names[batch.point[learnt]] == "airport")
+    needle, _ = direction.of_analysis(flat[:, learnt[airport]].astype(float), None, truth[:, airport], np.ones(len(airport)))
+    _, eta = direction.of_analysis(flat[:, learnt].astype(float), needle)
+    layers["vector"] = needle, direction.Setting.fit(batch[learnt], eta, truth, sites, trait, block, log)
+    rows_late = np.flatnonzero(np.repeat(np.isin(np.arange(len(hours)), late), len(both)))
+    _, eta = direction.of_analysis(np.nan_to_num(flat[:, rows_late]).astype(float), needle)
+    layer = layers["vector"][1]
+    moved = layer.move(batch[rows_late], sites.longitude, layer.carry(sites), trait, eta)
+    add(v, "setting", np.where(np.isfinite(flat[:, rows_late]), moved, np.nan).reshape(2, len(late), -1))
+    describe = pl.DataFrame({"place": everyone, "kind": names, "group": np.where(unseen, "unseen", "seen")})
+    return layers, pl.concat(rows).join(describe, on="place")
+
+
+def _stands_out(root: Path, sites: Sites) -> np.ndarray:
+    with np.load(root / "atlas.npz") as held:
+        return urma.stands_out({k: held[k] for k in urma.VARIABLES}, sites.latitude, sites.longitude)
+
+
+def _seen_at(root: Path, hours: np.ndarray, keep: np.ndarray, places: list[pl.DataFrame]) -> dict[str, np.ndarray]:
+    """The readings at some hours at the airports kept and then at each table of places, by ``past.VARIABLES``."""
+    when = [cases.EPOCH + timedelta(hours=int(h)) for h in hours]
+    years = sorted({w.year for w in when})
+    airports = cases.Observations(root, years)
+    parts = [np.stack([airports.at(int(h))[[0, 1, 3]] for h in hours])[:, :, keep]]
+    for which, table in zip(store.PLACE_SETS, places):
+        number = table.select("network", "id").with_row_index("station")
+        out = np.full((len(hours), 3, len(table)), np.nan, np.float32)
+        held = {}
+        for year in years:
+            held |= {h: f for h, f in cases._readings(root, which, year).items() if h.year == year}
+        for i, w in enumerate(when):
+            if w in held:
+                got = held[w].join(number, on=["network", "id"], how="inner")
+                at = got["station"].to_numpy()
+                for k, name in enumerate(("t", "wind", "direction")):
+                    out[i, k, at] = got[name].cast(pl.Float64).fill_null(float("nan")).to_numpy()
+        out[:, 0], out[:, 1] = out[:, 0] * 1.8 + 32, out[:, 1] * cases.MPH
+        parts.append(out)
+    whole = np.concatenate(parts, axis=2)
+    return {"t": whole[:, 0], "wind": whole[:, 1], "vector": cases.hourly_vectors(whole[:, 1], whole[:, 2])}
+
+
 def choose(sums: pl.DataFrame) -> tuple[dict[str, str], dict[str, tuple[int, ...]]]:
     """The last stage that earned its place for each variable, and the lead bands where NBM on its own did better.
 
@@ -446,6 +747,8 @@ def choose(sums: pl.DataFrame) -> tuple[dict[str, str], dict[str, tuple[int, ...
     """
     stage, bands = {}, {}
     for variable in sums["variable"].unique().sort().to_list():
+        if variable == "windy_direction":
+            continue  # It is the same forecast as ``direction``, so it takes the same choice.
         part = sums.filter(pl.col("variable") == variable)
         kept = "stage_1"
         for later in ("stage_2", "stage_3", "stage_4"):
@@ -459,6 +762,8 @@ def choose(sums: pl.DataFrame) -> tuple[dict[str, str], dict[str, tuple[int, ...
             if against["weeks"] >= 8 and not against["difference"] < 0:
                 lost.append(b)
         bands[variable] = tuple(lost)
+    if "direction" in stage:
+        stage["windy_direction"], bands["windy_direction"] = stage["direction"], bands["direction"]
     return stage, bands
 
 
@@ -509,11 +814,37 @@ def fit_all(root: str | Path, config: TrainConfig, variables=learn.VARIABLES, sh
     return pooled
 
 
+def fit_direction(root: str | Path, config: TrainConfig, share: float = 1.0, past_share: float = 0.5, log=print) -> direction.Compass:
+    """``fit_all`` for wind direction."""
+    table = pl.read_parquet(Path(root) / "stations.parquet")
+    keep = usable(table)
+    table = table.filter(pl.Series(keep))
+    kinds = {"reforecast": list(range(2000, 2020)), "operational": list(range(2020, 2027))}
+    runs, state = load_state(root, kinds, keep, "direction_state")
+    end = int(runs.max()) + 1
+    contrasts = load_contrasts(root, kinds["operational"])
+    past = direction.name_outcome(assign(load(root, "reforecast", kinds["reforecast"], keep, runs, 0, end, past_share, 1, True), 3))
+    recent = load(root, "operational", kinds["operational"], keep, runs, 0, end, share, 2, True)
+    recent = direction.read_by_mode(assign(settled(recent, drift.Drift.fit(*contrasts), contrasts), 4))
+    near, late = split_late(recent.frame["init"], end, config.gap_days)
+    recent, late = recent[near], late[near]
+    fitted, _ = direction.train(learn.Ground.of(table, load_bend(root)), np.arange(len(table)), past, recent, state,
+                                load_tallies(root, list(store.YEARS), keep, "_direction"), late, config, log)
+    fitted.vanes = files.load(Path(root) / "cases" / "vanes.npz")
+    return fitted
+
+
 def add_local(root: str | Path, pooled: learn.Pooled, config: TrainConfig, share: float = 0.5, log=print) -> None:
     """Fit the local layer on every season and place, and attach it with the lessons it came from."""
     held = Apart.of(root, pooled, config, 2026, 0.0)
     pooled.local, lessons = held.fit(int(held.runs.max()) + 1, share, log)
     pooled.taught = tune.Taught(held.sites, held.trait, held.network.astype(str), lessons)
+
+
+def add_local_direction(root: str | Path, fitted: direction.Compass, config: TrainConfig, share: float = 0.5, log=print) -> None:
+    """``add_local`` for wind direction."""
+    held = Vaned.of(root, fitted, config, 2026, 0.0, 2**31 - 1)
+    fitted.apart = held.fit(int(held.runs.max()) + 1, share, log)
 
 
 def places(sums: pl.DataFrame) -> pl.DataFrame:
@@ -537,6 +868,8 @@ def places(sums: pl.DataFrame) -> pl.DataFrame:
 
 
 def choose_local(sums: pl.DataFrame) -> tuple[str, ...]:
-    """The variables whose local layer beat the airport model at places away from airports that it never saw."""
+    """The variables whose local layer beat the airport model at places away from airports that it never saw. A network has
+    no habit of direction, so there the layer is compared as a caller gets it."""
     away = sums.filter(pl.col("kind") != "airport", pl.col("group") == "unseen")
-    return tuple(v for v in local.VARIABLES if compare(away.filter(pl.col("variable") == v), "local", "habit")["high"] < 0)
+    ways = {**dict.fromkeys(local.VARIABLES, ("local", "habit")), "direction": ("bare", "pooled")}
+    return tuple(v for v, way in ways.items() if compare(away.filter(pl.col("variable") == v), *way)["high"] < 0)

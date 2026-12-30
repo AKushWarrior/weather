@@ -47,8 +47,15 @@ def _text(variable) -> np.ndarray:
     return np.char.strip(code.view(f"S{raw.shape[1]}")[:, 0].astype(str))
 
 
+def bearing(east: pl.Expr, north: pl.Expr) -> pl.Expr:
+    """The direction of a vector in degrees clockwise from north, from above 0 to 360, or null where it has no length."""
+    turned = pl.arctan2(east, north).degrees() % 360
+    return pl.when((east**2 + north**2) > 1e-6).then(pl.when(turned == 0).then(360.0).otherwise(turned))
+
+
 def parse(body: bytes) -> pl.DataFrame:
-    """One hour's file as a row for each station: the mean of its good readings in degrees Celsius and m/s."""
+    """One hour's file as a row for each station: the mean of its good readings in degrees Celsius and m/s, and the
+    direction of its mean wind vector in degrees."""
     from scipy.io import netcdf_file
 
     file = netcdf_file(io.BytesIO(gzip.decompress(body)), mmap=False)
@@ -64,18 +71,21 @@ def parse(body: bytes) -> pl.DataFrame:
         marks = np.asarray(v[f"{name}DD"][:]).reshape(len(values), -1)[:, 0]
         return np.where(np.isin(marks, _PASS) & (values >= low) & (values <= high), values, np.nan)
 
+    wind, turned = good("windSpeed", 0.0, 60.0), np.radians(good("windDir", 0.0, 360.0))
     mast = pl.DataFrame({"network": list(MAST), "mast": list(MAST.values())})
     frame = pl.DataFrame({
         "network": network, "id": _text(v["stationId"]), "latitude": latitude, "longitude": longitude,
         "elevation": v["elevation"][:].astype(float), "t": good("temperature", 215.0, 330.0) - 273.15,
-        "wind": good("windSpeed", 0.0, 60.0),
+        "wind": wind, "from_east": wind * np.sin(turned), "from_north": wind * np.cos(turned),
     }).filter(pl.Series(inside)).fill_nan(None)
     out = frame.group_by("network", "id").agg(
-        pl.col("latitude", "longitude", "elevation").median(), pl.col("t", "wind").mean(), reports=pl.len())
+        pl.col("latitude", "longitude", "elevation").median(), pl.col("t", "wind").mean(), pl.col("from_east", "from_north").mean(), reports=pl.len()
+    ).with_columns(direction=bearing(pl.col("from_east"), pl.col("from_north"))).drop("from_east", "from_north")
     # A speed at height z becomes one at 10 m by the log law over short grass.
     to_ten = np.log(10 / 0.03) / (pl.col("mast") / 0.03).log()
     return (
         out.join(mast, on="network", how="left").with_columns(wind=pl.col("wind") * to_ten).drop("mast")
+        .with_columns(direction=pl.when(pl.col("wind") > 0).then("direction"))
         .filter(pl.any_horizontal(pl.col("t", "wind").is_not_null())).sort("network", "id")
     )
 

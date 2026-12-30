@@ -33,6 +33,13 @@ def build(kind: str, year: int):
         done = cases.build_contrasts(ROOT, year)
     elif kind == "tally":
         done = cases.build_tally(ROOT, year)
+    elif kind == "vanes":
+        done = cases.fit_vanes(ROOT)
+    elif kind == "direction_tally":
+        done = cases.build_direction_tally(ROOT, year)
+    elif kind.endswith("_direction"):
+        of = kind.removesuffix("_direction")
+        done = cases.build_place_direction(ROOT, year, of) if of in store.PLACE_SETS else cases.build_direction(ROOT, of, year)
     else:
         done = cases.build(ROOT, kind, year, bands=5 if kind == "operational" else 2)
     volume.commit()
@@ -48,6 +55,20 @@ def cases(only: str = ""):
     asks = [("tally", y) for y in store.YEARS]
     asks += [(k, y) for k in ("operational", "contrasts") for y in range(2020, 2027)] + [("reforecast", y) for y in range(2000, 2020)]
     asks += [(k, y) for k in store.PLACE_SETS for y in range(2020, 2027)]
+    asks = [a for a in asks if only in ("", a[0])]
+    for done in build.starmap(asks, return_exceptions=True, order_outputs=False):
+        print(done, flush=True)
+
+
+@app.local_entrypoint()
+def directions(only: str = ""):
+    """The cases of wind direction, which are built on the rows that ``cases`` wrote."""
+    from weather import store
+
+    if only in ("", "vanes"):
+        print(build.remote("vanes", 0), flush=True)
+    asks = [("operational_direction", y) for y in range(2020, 2027)] + [("reforecast_direction", y) for y in range(2000, 2020)]
+    asks += [("direction_tally", y) for y in store.YEARS] + [(f"{k}_direction", y) for k in store.PLACE_SETS for y in range(2020, 2027)]
     asks = [a for a in asks if only in ("", a[0])]
     for done in build.starmap(asks, return_exceptions=True, order_outputs=False):
         print(done, flush=True)
@@ -69,8 +90,11 @@ def fold(name: str, first: int, last: int, variable: str, share: float, changes:
     def log(*said):
         print(f"[{time.time() - start:6.0f} s] {name} {first}:", *said, flush=True)
 
-    pooled, sums = validate.experiment(ROOT, TrainConfig(threads=16, **changes), (first, last), (variable,), share=share,
-                                       past_share=0.5 * share, log=log)
+    config = TrainConfig(threads=16, **changes)
+    if variable == "direction":
+        pooled, sums = validate.direction_experiment(ROOT, config, (first, last), share, 0.5 * share, log)
+    else:
+        pooled, sums = validate.experiment(ROOT, config, (first, last), (variable,), share=share, past_share=0.5 * share, log=log)
     folder = Path(ROOT) / "runs" / name / "parts"
     folder.mkdir(parents=True, exist_ok=True)
     sums.write_parquet(folder / f"{first}_{variable}.parquet")
@@ -89,7 +113,7 @@ def gather(name: str, first: int):
 
     volume.reload()
     folder = Path(ROOT) / "runs" / name
-    paths = sorted((folder / "parts").glob(f"{first}_*.pickle"))
+    paths = [folder / "parts" / f"{first}_{v}.pickle" for v in ("t", "wind", "wet")]
     held = [pickle.loads(p.read_bytes()) for p in paths]
     whole = held[0]
     for part in held[1:]:
@@ -108,8 +132,9 @@ def score(name: str, seasons: str = "2021,2022,2023", variables: str = "t,wind,w
     asks = [(name, y, y, v, share, json.loads(changes)) for y in years for v in variables.split(",")]
     for done in fold.starmap(asks, return_exceptions=True, order_outputs=False):
         print(done, flush=True)
-    for done in gather.starmap([(name, y) for y in years], return_exceptions=True):
-        print(done, flush=True)
+    if {"t", "wind", "wet"} <= set(variables.split(",")):
+        for done in gather.starmap([(name, y) for y in years], return_exceptions=True):
+            print(done, flush=True)
 
 
 @app.function(image=image, volumes=MOUNT, cpu=16, memory=98304, timeout=2 * 3600)
@@ -140,6 +165,72 @@ def local_fold(name: str, first: int, last: int, share: float, changes: dict):
     return first, time.time() - start
 
 
+@app.function(image=image, volumes=MOUNT, cpu=16, memory=98304, timeout=2 * 3600)
+def local_direction(name: str, first: int, last: int, share: float, changes: dict):
+    """``local_fold`` for wind direction, on the model that ``fold`` saved."""
+    import pickle
+    import time
+    from pathlib import Path
+
+    import numpy as np
+
+    from weather import validate
+    from weather.config import TrainConfig
+
+    volume.reload()
+    start = time.time()
+
+    def log(*said):
+        print(f"[{time.time() - start:6.0f} s] {name} {first} local:", *said, flush=True)
+
+    folder = Path(ROOT) / "runs" / name / "parts"
+    fitted = pickle.loads((folder / f"{first}_direction.pickle").read_bytes())
+    made, sums, studied = validate.local_direction_experiment(ROOT, fitted, TrainConfig(threads=16, **changes), (first, last), share, log)
+    sums.write_parquet(folder / f"{first}_direction_local.parquet")
+    np.savez(folder / f"{first}_direction_lessons.npz", **studied)
+    (folder / f"{first}_direction_local.pickle").write_bytes(pickle.dumps(made))
+    volume.commit()
+    return "direction", first, time.time() - start
+
+
+@app.local_entrypoint()
+def local_directions(name: str, seasons: str = "2021,2022,2023", share: float = 1.0):
+    asks = [(name, int(y), int(y), share, {}) for y in seasons.split(",")]
+    for done in local_direction.starmap(asks, return_exceptions=True, order_outputs=False):
+        print(done, flush=True)
+
+
+@app.function(image=image, volumes=MOUNT, cpu=16, memory=131072, timeout=2 * 3600)
+def past_fold(name: str, first: int, last: int):
+    """Learn to correct the 1 km analysis before a season, and score it there."""
+    import pickle
+    import time
+    from pathlib import Path
+
+    from weather import validate
+    from weather.config import TrainConfig
+
+    volume.reload()
+    start = time.time()
+
+    def log(*said):
+        print(f"[{time.time() - start:6.0f} s] {name} {first}:", *said, flush=True)
+
+    fitted, sums = validate.history_experiment(ROOT, TrainConfig(threads=16), (first, last), log)
+    folder = Path(ROOT) / "runs" / name / "parts"
+    folder.mkdir(parents=True, exist_ok=True)
+    sums.write_parquet(folder / f"{first}_history.parquet")
+    (folder / f"{first}_history.pickle").write_bytes(pickle.dumps(fitted))
+    volume.commit()
+    return first, "history", time.time() - start
+
+
+@app.local_entrypoint()
+def history(name: str, seasons: str = "2021,2022,2023"):
+    for done in past_fold.starmap([(name, int(y), int(y)) for y in seasons.split(",")], return_exceptions=True, order_outputs=False):
+        print(done, flush=True)
+
+
 @app.local_entrypoint()
 def local(name: str, seasons: str = "2021,2022,2023", share: float = 1.0, changes: str = "{}"):
     import json
@@ -163,9 +254,10 @@ def relief():
     with np.load(Path(ROOT) / "atlas.npz") as held:
         whole = urma.relief({k: held[k] for k in urma.VARIABLES})
     small = urma.pack(whole)
+    bend = np.load(Path(ROOT) / "bend.npy")
     path = Path(ROOT) / "release" / pool.RELIEF
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, relief=small)
+    np.savez_compressed(path, relief=small, bend=urma.pack_bend(bend))
     volume.commit()
     table = pl.read_parquet(Path(ROOT) / "places.parquet")
     at = lambda field: urma.GRID.at(field, table["latitude"].to_numpy(), table["longitude"].to_numpy())
@@ -189,7 +281,10 @@ def whole(name: str, variable: str):
     def log(*said):
         print(f"[{time.time() - start:6.0f} s] {name}:", *said, flush=True)
 
-    pooled = validate.fit_all(ROOT, TrainConfig(threads=16), (variable,), log=log)
+    if variable == "direction":
+        pooled = validate.fit_direction(ROOT, TrainConfig(threads=16), log=log)
+    else:
+        pooled = validate.fit_all(ROOT, TrainConfig(threads=16), (variable,), log=log)
     path = Path(ROOT) / "runs" / name / f"{variable}.pickle"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(pickle.dumps(pooled))
@@ -198,8 +293,9 @@ def whole(name: str, variable: str):
 
 
 @app.function(image=image, volumes=MOUNT, cpu=16, memory=98304, timeout=2 * 3600)
-def finish(name: str, development: str, final: str):
-    """Join the variables, add the local layer, the stages, and the scores, and write the file a caller downloads."""
+def finish(name: str, development: str, final: str, turning: str):
+    """Join the variables, add the local layer, the stages, and the scores, and write the file a caller downloads.
+    ``turning`` is the development run that holds direction, or is empty where ``development`` does."""
     import pickle
     from pathlib import Path
 
@@ -214,23 +310,33 @@ def finish(name: str, development: str, final: str):
     pooled = parts[0]
     for part in parts[1:]:
         pooled.fitted |= part.fitted
-    validate.add_local(ROOT, pooled, TrainConfig(threads=16), log=lambda *said: print(*said, flush=True))
-    read = lambda end: {which: pl.concat(pl.read_parquet(runs / run / f"{y}{end}.parquet") for y in seasons) for which, run, seasons
-                        in (("development", development, pool.DEVELOPMENT), ("final", final, pool.FINAL))}
+    pooled.compass = pickle.loads((runs / name / "direction.pickle").read_bytes())
+    log = lambda *said: print(*said, flush=True)
+    validate.add_local(ROOT, pooled, TrainConfig(threads=16), log=log)
+    validate.add_local_direction(ROOT, pooled.compass, TrainConfig(threads=16), log=log)
+
+    def read(end: str) -> dict[str, pl.DataFrame]:
+        held = {}
+        for which, run, other, seasons in (("development", development, turning or development, pool.DEVELOPMENT),
+                                           ("final", final, final, pool.FINAL)):
+            paths = [p for y in seasons for p in (runs / run / f"{y}{end}.parquet", runs / other / "parts" / f"{y}_direction{end}.parquet")]
+            held[which] = pl.concat([pl.read_parquet(p) for p in paths], how="diagonal_relaxed")
+        return held
+
     made = pool.finish(pooled, read(""), read("_local"), Path(ROOT))
     path = Path(ROOT) / "release" / pool.FITTED
     files.save(path, made)
     volume.commit()
     return {"file": path.name, "megabytes": path.stat().st_size / 1e6, "stages": pooled.stage, "bands": pooled.nbm_bands,
-            "local": sorted(pooled.local)}
+            "local": sorted(pooled.local), "direction at a place": pooled.compass.apart is not None}
 
 
 @app.local_entrypoint()
-def release(development: str = "", final: str = "", only: str = ""):
+def release(development: str = "", final: str = "", only: str = "", variables: str = "t,wind,wet,direction", turning: str = ""):
     if only in ("", "relief"):
         print(relief.remote(), flush=True)
     if only in ("", "fit", "whole"):
-        for done in whole.starmap([("whole", v) for v in ("t", "wind", "wet")]):
+        for done in whole.starmap([("whole", v) for v in variables.split(",")]):
             print(done, flush=True)
     if only in ("", "fit", "finish"):
-        print(finish.remote("whole", development, final), flush=True)
+        print(finish.remote("whole", development, final, turning), flush=True)

@@ -21,7 +21,7 @@ import numpy as np
 import polars as pl
 from scipy.optimize import minimize_scalar
 
-from . import cases, climate, dist, parent, terrain
+from . import cases, climate, dist, parent, terrain, urma
 from .cases import BANDS
 from .climate import Climate
 from .config import TrainConfig
@@ -92,11 +92,16 @@ class Ground:
     sites: Sites
     model_height: np.ndarray
     fields: np.ndarray  # terrain.FIELDS
+    #: ``urma.bend_at``, which wind direction alone reads.
+    bend: np.ndarray | None = None
 
     @classmethod
-    def of(cls, table: pl.DataFrame) -> Ground:
+    def of(cls, table: pl.DataFrame, bend: np.ndarray | None = None) -> Ground:
+        """``bend`` is the map of ``urma.solve_bend``."""
         fields = np.stack([table[f"ground_{f}"].to_numpy() for f in terrain.FIELDS], axis=1).astype(float)
-        return cls(Sites.of(table), table["model_height"].to_numpy().astype(float), fields)
+        sites = Sites.of(table)
+        return cls(sites, table["model_height"].to_numpy().astype(float), fields,
+                   None if bend is None else urma.bend_at(bend, sites.latitude, sites.longitude))
 
 
 @dataclass
@@ -254,13 +259,14 @@ class Offsets:
 
 @dataclass
 class State:
-    """What was known at each point when each run was issued: ``(2, runs, points, cases.STATE)``."""
+    """What was known at each point when each run was issued: ``(2, runs, points, names)``."""
 
     values: np.ndarray
+    names: tuple[str, ...] = cases.STATE
 
     def at(self, batch: Batch) -> dict[str, np.ndarray]:
         held = self.values[batch.mode, batch.run, batch.point]
-        return {name: held[:, k] for k, name in enumerate(cases.STATE)}
+        return {name: held[:, k] for k, name in enumerate(self.names)}
 
 
 @dataclass
@@ -269,21 +275,22 @@ class Messenger:
 
     kriging: dict[str, Kriging]
     stations: np.ndarray
+    names: tuple[str, ...] = cases.STATE
 
     @classmethod
-    def fit(cls, state: np.ndarray, ground: Ground, stations: np.ndarray, seed: int) -> Messenger:
+    def fit(cls, state: np.ndarray, ground: Ground, stations: np.ndarray, seed: int, names: tuple[str, ...] = cases.STATE) -> Messenger:
         """``state`` is ``(runs, stations, STATE)``. Each kernel is fitted on 40 runs drawn at random."""
         rng = np.random.default_rng(seed)
         sites = ground.sites[stations]
         held = {}
-        for k, name in enumerate(cases.STATE):
+        for k, name in enumerate(names):
             values = state[:, stations, k]
             good = np.flatnonzero(np.isfinite(values).mean(1) > 0.6)
             some = np.sort(rng.choice(good, min(40, len(good)), replace=False))
             block = values[some].T
             block = np.where(np.isfinite(block), block, np.nanmean(block, axis=0))
             held[name] = Kriging.fit(sites, block, order=0, most=700)
-        return cls(held, stations)
+        return cls(held, stations, names)
 
     def reach(self, to: Sites, names: tuple[str, ...], most: int) -> np.ndarray:
         """The stations, in the training table, whose readings bear on any point in ``to``: the ``most`` with the
@@ -297,13 +304,13 @@ class Messenger:
     def only(self, stations: np.ndarray) -> Messenger:
         """The same kernels over some of the stations. A live forecast reads the stations nearby and no others."""
         keep = np.flatnonzero(np.isin(self.stations, stations))
-        return Messenger({k: v.only(keep) for k, v in self.kriging.items()}, self.stations[keep])
+        return Messenger({k: v.only(keep) for k, v in self.kriging.items()}, self.stations[keep], self.names)
 
     def carry(self, state: np.ndarray, to: Sites, index: np.ndarray) -> State:
         """``state`` is ``(runs, stations, STATE)`` over the training table."""
         index = positions(self.stations, index)
-        out = np.zeros((2, state.shape[0], len(to), len(cases.STATE)), dtype=np.float32)
-        for k, name in enumerate(cases.STATE):
+        out = np.zeros((2, state.shape[0], len(to), len(self.names)), dtype=np.float32)
+        for k, name in enumerate(self.names):
             kriging = self.kriging[name]
             weights, _ = carry(kriging, to, index)
             hidden, _ = kriging.leave_one_out()
@@ -313,7 +320,7 @@ class Messenger:
             here = np.flatnonzero(index >= 0)
             raw = state[:, self.stations[index[here]], k]
             out[0][:, here, k] = np.where(np.isfinite(raw), raw, out[0][:, here, k])
-        return State(out)
+        return State(out, self.names)
 
 
 @dataclass
@@ -760,6 +767,8 @@ class Pooled:
     taught: object = None
     #: The lead bands where NBM on its own did better, by variable.
     nbm_bands: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    #: The model of wind direction (``direction.Compass``).
+    compass: object = None
 
     def network(self, ground: Ground, index: np.ndarray, state: np.ndarray) -> Network:
         """What the stations know, carried to new points. ``state`` is ``(runs, stations, STATE)`` over ``table``."""

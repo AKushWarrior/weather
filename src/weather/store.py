@@ -26,8 +26,9 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import airquality, gefs, mesonet, nbm, net, stations, terrain, urma
+from . import airquality, gefs, history, mesonet, nbm, net, stations, terrain, urma
 from .grid import Sampler
+from .place import Sites
 
 #: Hours from a run's start until its last step is published. The step for day 16 reached AWS between 6 h 28 min and
 #: 6 h 35 min after the start on the four days I checked, from 2020 to 2026.
@@ -183,9 +184,18 @@ def write_places(root: str | Path, picked: pl.DataFrame, ground: np.ndarray, whi
     return table
 
 
+def _fields(path: Path) -> int:
+    """How many fields a file of the store holds, or none if it is not there. A file written before a field was added is
+    read again, and the values it held stay as they were, so that what was trained on them can be repeated."""
+    if not path.exists():
+        return 0
+    with np.load(path) as held:
+        return held["values"].shape[1]
+
+
 def write_forecast(root: str | Path, kind: str, init: datetime) -> str:
     path = path_of(root, kind, init)
-    if path.exists():
+    if path.exists() and (kind != "nbm" or _fields(path) == len(nbm.FIELDS)):
         return "kept"
     table = pl.read_parquet(Path(root) / f"{kind if kind in PLACE_SETS else 'stations'}.parquet")
     sampler = Sampler(table["latitude"].to_numpy(), table["longitude"].to_numpy())
@@ -194,6 +204,11 @@ def write_forecast(root: str | Path, kind: str, init: datetime) -> str:
         # Kept as hours since the GEFS run, the clock every other file uses.
         shift = int((run - init) / timedelta(hours=1))
         whole = np.where(np.isnan(values), gefs.MISSING, np.rint(values * 100)).astype(np.int16)
+        if path.exists():
+            with np.load(path) as held:
+                if not np.array_equal(held["hours"], hours + shift):
+                    raise ValueError(f"the NBM run of {run:%Y-%m-%d %H}Z has other hours than the ones in {path.name}")
+                whole[:, : held["values"].shape[1]] = held["values"]
         _save(path, hours=hours + shift, values=whole)
         return "written"
     if kind == "reforecast":
@@ -208,18 +223,29 @@ def write_forecast(root: str | Path, kind: str, init: datetime) -> str:
 
 def write_observations(root: str | Path, year: int) -> str:
     path = Path(root) / "observations" / f"{year}.npz"
-    if path.exists():
+    if _fields(path) == len(stations.FIELDS):
         return "kept"
     table = pl.read_parquet(Path(root) / "stations.parquet")
-    _save(path, values=stations.read_year(table["id"].to_list(), year, parallel=8))
+    values = stations.read_year(table["id"].to_list(), year, parallel=8)
+    if path.exists():
+        with np.load(path) as held:
+            values[:, : held["values"].shape[1]] = held["values"]
+    _save(path, values=values)
     return "written"
+
+
+def _directions_added(path: Path, frame: pl.DataFrame, on: list[str]) -> pl.DataFrame:
+    """``frame``, or the readings already at ``path`` with the directions of ``frame``."""
+    if not path.exists():
+        return frame
+    return pl.read_parquet(path).join(frame.select(*on, "direction"), on=on, how="left")
 
 
 def write_mesonet(root: str | Path, hour: datetime) -> str:
     path = Path(root) / "mesonet" / str(hour.year) / f"{hour:%Y%m%d%H}.parquet"
-    if path.exists():
+    if path.exists() and "direction" in pl.read_parquet_schema(path):
         return "kept"
-    frame = mesonet.read(hour)
+    frame = _directions_added(path, mesonet.read(hour), ["network", "id"])
     path.parent.mkdir(parents=True, exist_ok=True)
     scratch = path.with_suffix(f".{os.getpid()}.part")
     frame.write_parquet(scratch, compression="zstd")
@@ -229,10 +255,11 @@ def write_mesonet(root: str | Path, hour: datetime) -> str:
 
 def write_airquality(root: str | Path, year: int) -> str:
     path = Path(root) / "airquality" / f"{year}.parquet"
-    if path.exists():
+    if path.exists() and "direction" in pl.read_parquet_schema(path):
         return "kept"
     path.parent.mkdir(parents=True, exist_ok=True)
-    airquality.read(year, [h for h in local_hours() if h.year == year]).write_parquet(path, compression="zstd")
+    frame = airquality.read(year, [h for h in local_hours() if h.year == year])
+    _directions_added(path, frame, ["id", "hour"]).write_parquet(path, compression="zstd")
     return "written"
 
 
@@ -257,3 +284,60 @@ def merge_atlas(root: str | Path) -> str:
     made = urma.solve(gram, sums)
     np.savez(Path(root) / "atlas.npz", **made)
     return f"{len(paths)} parts, {int(gram[0, 0, 0])} hours"
+
+
+def bend_hours() -> list[datetime]:
+    """The hours the bend of ``urma`` is learned from. They end before the seasons a finished model is scored on."""
+    return [h for h in local_hours() if h < datetime(2024, 7, 1)]
+
+
+def write_bend(root: str | Path, part: int, hours: list[datetime]) -> str:
+    path = Path(root) / "bend" / f"{part}.npz"
+    if path.exists():
+        return "kept"
+    gram, sums, lost = urma.accumulate_bend(hours)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _save(path, gram=gram, sums=sums, lost=np.array(lost))
+    return "written"
+
+
+def merge_bend(root: str | Path) -> str:
+    """Solve for the bend from every part."""
+    gram, sums, lost, paths = 0.0, 0.0, 0, sorted((Path(root) / "bend").glob("*.npz"))
+    for path in paths:
+        with np.load(path) as held:
+            gram, sums, lost = gram + held["gram"].astype(float), sums + held["sums"], lost + int(held["lost"])
+    np.save(Path(root) / "bend.npy", urma.solve_bend(gram, sums))
+    return f"{len(paths)} parts, {int(gram[2, 2, 0, 0])} hours, {lost} absent"
+
+
+def analysis_parts() -> list[tuple[int, int, list[int]]]:
+    """The hours of ``local_hours`` by the block of the 1 km archive that holds them: the year, the block, and the hours,
+    counted from the start of the year."""
+    out: dict[tuple[int, int], list[int]] = {}
+    for hour in local_hours():
+        if hour.year <= max(history.years()):
+            h = int((hour - datetime(hour.year, 1, 1)) / timedelta(hours=1))
+            out.setdefault((hour.year, h // 144), []).append(h)
+    return [(year, block, hours) for (year, block), hours in sorted(out.items())]
+
+
+def early_parts(first: int = 1999, last: int = 2019) -> list[tuple[int, int, list[int]]]:
+    """Hours from the years before GEFS version 12 ran, as ``analysis_parts``: every sixth block, at every eleventh hour, so
+    that the sample walks through the seasons and the clock. The sources of the analysis changed over those years."""
+    return [(year, block, list(range(block * 144 + year % 11, block * 144 + 144, 11)))
+            for year in range(first, last + 1) for block in range(year % 6, 60, 6)]
+
+
+def write_analysis(root: str | Path, year: int, block: int, hours: list[int], folder: str = "analysis") -> str:
+    """NOAA's 1 km analysis at every station and then every place of each set, at some hours. A reading at a place is one
+    hour's, so this is what a history of the place would start from."""
+    path = Path(root) / folder / f"{year}_{block}.npz"
+    if path.exists():
+        return "kept"
+    tables = [pl.read_parquet(Path(root) / f"{name}.parquet") for name in ("stations", *PLACE_SETS)]
+    sites = Sites(*(np.concatenate([getattr(Sites.of(t), f) for t in tables]) for f in Sites.__dataclass_fields__))
+    values = history.analysis(year, np.array(hours), sites, ("t", "u", "v"), parallel=24)
+    _save(path, hours=np.array([int((datetime(year, 1, 1) - datetime(1970, 1, 1)) / timedelta(hours=1)) + h for h in hours]),
+          values=values, first=np.cumsum([0, *(t.height for t in tables)]))
+    return "written"

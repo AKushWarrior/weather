@@ -18,11 +18,13 @@ import polars as pl
 from . import net
 
 BUCKET = "noaa-ghcnh-pds"
+ARCHIVE = "https://www.ncei.noaa.gov/oa/global-historical-climatology-network"
 #: The lower 48 states and their coast, as (south, north, west, east).
 LOWER_48 = (24.0, 49.6, -125.0, -66.5)
 
-#: Values are stored as 16-bit integers of ``value * 10``: degrees Celsius, m/s, and mm.
-FIELDS = ("t", "wind", "rain")
+#: Values are stored as 16-bit integers of ``value * 10``: degrees Celsius, m/s, mm, and the direction the wind blows
+#: from in degrees clockwise from north. A calm or variable wind has no direction.
+FIELDS = ("t", "wind", "rain", "direction")
 SCALE = 10
 MISSING = -32768
 
@@ -89,7 +91,7 @@ def hourly(body: bytes, year: int) -> np.ndarray:
     """
     parts = ("", "_Quality_Code", "_Source_Code")
     columns = ["DATE", "temperature_Report_Type"]
-    columns += [f"{v}{p}" for v in ("temperature", "wind_speed", "precipitation") for p in parts]
+    columns += [f"{v}{p}" for v in ("temperature", "wind_speed", "precipitation", "wind_direction") for p in parts]
     frame = pl.read_parquet(io.BytesIO(body), columns=columns)
     kind = pl.col("temperature_Report_Type").cast(pl.String).str.strip_chars()
     rank = pl.when(kind.is_in(_ROUTINE)).then(0).when(kind == "FM16").then(2).otherwise(1)
@@ -101,17 +103,22 @@ def hourly(body: bytes, year: int) -> np.ndarray:
         .filter(pl.col("at").is_not_null(), pl.col("off") <= 10)
         .select(
             "hour", "rank", "off", t=_clean("temperature"), wind=_clean("wind_speed"), rain=_clean("precipitation"),
+            direction=_clean("wind_direction"),
             own=(pl.col("precipitation_Source_Code").cast(pl.String) != _LONG_RAIN).fill_null(True),
         )
         .with_columns(
             t=pl.when(pl.col("t").is_between(-60, 57)).then("t"),
             wind=pl.when(pl.col("wind").is_between(0, 60)).then("wind"),
             rain=pl.when(pl.col("rain").is_between(0, _MOST_RAIN) & (pl.col("rank") == 0) & pl.col("own")).then("rain"),
+            # A direction of 999 stands for a calm or variable wind, and 360 for north.
+            direction=pl.when(pl.col("direction").is_between(1, 360) & (pl.col("wind") > 0)).then("direction"),
             off=pl.col("off").abs(),
         )
         .sort("hour", "rank", "off", "t", "wind", nulls_last=True)
         .group_by("hour", maintain_order=True)
-        .agg(pl.col("t").drop_nulls().first(), pl.col("wind").drop_nulls().first(), pl.col("rain").max())
+        .agg(pl.col("t").drop_nulls().first(), pl.col("wind").drop_nulls().first(), pl.col("rain").max(),
+             # The direction comes from the report that gave the speed.
+             pl.col("direction").filter(pl.col("wind").is_not_null()).first())
     )
     start = datetime(year, 1, 1)
     hours = int((datetime(year + 1, 1, 1) - start) / timedelta(hours=1))
@@ -152,8 +159,10 @@ def read_year(stations: list[str], year: int, parallel: int = 12) -> np.ndarray:
 
     def one(station: str) -> np.ndarray | None:
         key = f"hourly/access/by-year/{year}/parquet/GHCNh_{station}_{year}.parquet"
+        # The bucket holds no yearly files for 1931 through 1999, and NOAA's website does.
+        host = f"https://{BUCKET}.s3.amazonaws.com" if year >= 2000 else ARCHIVE
         try:
-            return hourly(net.get(f"https://{BUCKET}.s3.amazonaws.com/{key}"), year)
+            return hourly(net.get(f"{host}/{key}"), year)
         except net.NotFound:
             return None
 

@@ -21,9 +21,10 @@ START = datetime(2020, 5, 18)
 KNOT = 1.15077945
 
 #: ``t`` and ``t_sd`` in degrees Fahrenheit, ``wind`` and ``wind_sd`` in mph, and ``pop``, the chance in percent of at
-#: least 0.01 inch in the ``hours`` that end at the valid time.
-FIELDS = ("t", "t_sd", "wind", "wind_sd", "pop", "hours")
-_ROWS = {"TMP": "t", "TSD": "t_sd", "WSP": "wind", "WSD": "wind_sd", "P06": "p06", "P12": "p12"}
+#: least 0.01 inch in the ``hours`` that end at the valid time. ``direction`` is where the wind comes from, in tens of
+#: degrees clockwise from north, as the bulletins give it.
+FIELDS = ("t", "t_sd", "wind", "wind_sd", "pop", "hours", "direction")
+_ROWS = {"TMP": "t", "TSD": "t_sd", "WSP": "wind", "WSD": "wind_sd", "P06": "p06", "P12": "p12", "WDR": "direction"}
 _HEADER = re.compile(r"^ ?(\w+)\s+NBM\s+(?:V[\d.]+\s+)?(NB\w)\s+GUIDANCE\s+(\d+)/(\d+)/(\d{4})\s+(\d{2})00\s+UTC", re.MULTILINE)
 
 
@@ -92,6 +93,7 @@ def read(run: datetime, stations: list[str]) -> tuple[np.ndarray, np.ndarray]:
             values[i, 1, s] = cell.get("t_sd", np.nan)
             values[i, 2, s] = cell.get("wind", np.nan) * KNOT
             values[i, 3, s] = cell.get("wind_sd", np.nan) * KNOT
+            values[i, 6, s] = cell.get("direction") or np.nan
             if "p06" in cell:
                 values[i, 4, s], values[i, 5, s] = cell["p06"], 6
             elif "p12" in cell and owner[h] > 0:

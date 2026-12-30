@@ -25,7 +25,7 @@ from .report import KINDS, NAMES, Report
 #: The release that holds the fit with the default settings, and the thinned training store.
 RELEASE = "https://github.com/AKushWarrior/weather/releases/download/store-1"
 FITTED = "pooled-1.npz"
-#: ``urma.relief`` as ``urma.pack`` leaves it.
+#: ``urma.relief`` and ``urma.solve_bend``, packed.
 RELIEF = "atlas-1.npz"
 #: Seasons on which stages are chosen, and the two that were read once, after every choice was made. Each is forecast by
 #: a model trained on the seasons before it. A season runs from July of its year through June of the next.
@@ -59,11 +59,8 @@ def pooled_model(config: TrainConfig) -> tuple[learn.Pooled, Report]:
     return made
 
 
-def atlas(config: TrainConfig, sites: Sites) -> np.ndarray:
-    """How URMA's usual hour and season stand out at each point from the country around it."""
-    if config.store is not None:
-        with np.load(Path(config.store) / "atlas.npz") as held:
-            return urma.stands_out({k: held[k] for k in urma.VARIABLES}, sites.latitude, sites.longitude)
+def _maps() -> Path:
+    """The published maps of what URMA shows of the ground, fetched once."""
     path = net.cache_dir() / RELIEF
     if not path.exists():
         body = net.get(f"{RELEASE}/{RELIEF}")
@@ -71,8 +68,24 @@ def atlas(config: TrainConfig, sites: Sites) -> np.ndarray:
         path.parent.mkdir(parents=True, exist_ok=True)
         scratch.write_bytes(body)
         scratch.replace(path)
-    with np.load(path) as held:
+    return path
+
+
+def atlas(config: TrainConfig, sites: Sites) -> np.ndarray:
+    """How URMA's usual hour and season stand out at each point from the country around it."""
+    if config.store is not None:
+        with np.load(Path(config.store) / "atlas.npz") as held:
+            return urma.stands_out({k: held[k] for k in urma.VARIABLES}, sites.latitude, sites.longitude)
+    with np.load(_maps()) as held:
         return urma.GRID.at(urma.unpack(held["relief"]), sites.latitude, sites.longitude).T
+
+
+def bend(config: TrainConfig, sites: Sites) -> np.ndarray:
+    """What the ground at each point does to the wind over the country around it (``urma.bend_at``)."""
+    if config.store is not None:
+        return urma.bend_at(validate.load_bend(config.store), sites.latitude, sites.longitude)
+    with np.load(_maps()) as held:
+        return urma.bend_at(urma.unpack_bend(held["bend"]), sites.latitude, sites.longitude)
 
 
 def train(config: TrainConfig, log=print) -> tuple[learn.Pooled, Report]:
@@ -84,12 +97,17 @@ def train(config: TrainConfig, log=print) -> tuple[learn.Pooled, Report]:
             for y in seasons:
                 pooled, found = validate.experiment(root, config, (y, y), log=log)
                 sums.setdefault(which, []).append(found)
+                compass, found = validate.direction_experiment(root, config, (y, y), log=log)
+                sums[which].append(found)
                 if (root / "places.parquet").exists():
                     away.setdefault(which, []).append(validate.local_experiment(root, pooled, config, (y, y), log=log)[1])
+                    away[which].append(validate.local_direction_experiment(root, compass, config, (y, y), log=log)[1])
     pooled = validate.fit_all(root, config, log=log)
+    pooled.compass = validate.fit_direction(root, config, log=log)
     if (root / "places.parquet").exists():
         validate.add_local(root, pooled, config, log=log)
-    joined = lambda held: {which: pl.concat(parts) for which, parts in held.items()}
+        validate.add_local_direction(root, pooled.compass, config, log=log)
+    joined = lambda held: {which: pl.concat(parts, how="diagonal_relaxed") for which, parts in held.items()}
     return finish(pooled, joined(sums), joined(away), root)
 
 
@@ -101,6 +119,8 @@ def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], away: dict[str, 
     if not sums:
         return pooled, Report(pl.DataFrame(), pl.DataFrame(), notes=["The model was not scored."])
     pooled.stage, pooled.nbm_bands = stage, bands = validate.choose(sums["development"])
+    if pooled.compass is not None:
+        pooled.compass.stage, pooled.compass.nbm_bands = stage["direction"], bands["direction"]
     final = validate.with_model(sums["final"], stage, bands)
     begin, end = datetime(FINAL[0], 7, 1), datetime(FINAL[-1] + 1, 6, 30)
     said = {v: name.replace("_", " ") for v, name in NAMES.items()}
@@ -108,6 +128,8 @@ def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], away: dict[str, 
               f"Its stages were chosen on the seasons from {DEVELOPMENT[0]} to {DEVELOPMENT[-1] + 1}. 'unseen' stations "
               "were left out of training in whole clusters.")]
     for variable, kept in stage.items():
+        if variable == "windy_direction":
+            continue
         dropped = [s for s in ("stage_2", "stage_3", "stage_4") if s > kept]
         if dropped and variable != "wet":
             notes.append(f"{said[variable]}: {', '.join(dropped)} did not improve the score and is not used.")
@@ -121,6 +143,9 @@ def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], away: dict[str, 
         notes += [f"{said[v]}: the local layer did not improve the score away from airports and is not used."
                   for v in pooled.local if v not in kept]
         pooled.local = {v: layer for v, layer in pooled.local.items() if v in kept}
+        if pooled.compass is not None and pooled.compass.apart is not None and "direction" not in kept:
+            pooled.compass.apart = None
+            notes.append(f"{said['direction']}: the local layer did not improve the score away from airports and is not used.")
     named = lambda table: table.with_columns(pl.col("variable").replace(NAMES)) if table.height else table
     if places.height:
         places = places.with_columns(pl.col("kind").replace(KINDS))

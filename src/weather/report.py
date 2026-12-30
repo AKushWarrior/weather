@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 
 import polars as pl
 
-NAMES = {"t": "temperature", "wind": "wind_speed", "wet": "precipitation"}
+NAMES = {"t": "temperature", "wind": "wind_speed", "direction": "wind_direction", "windy_direction": "wind_direction_when_windy",
+         "wet": "precipitation"}
 #: The kinds of station in ``local.KINDS``, as a report names them.
 KINDS = {"airport": "airport", "sited": "standard mast", "monitor": "city air monitor", "loose": "other network"}
 

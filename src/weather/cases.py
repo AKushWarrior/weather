@@ -378,6 +378,240 @@ def build(root: str | Path, kind: str, year: int, width: int = 3, bands: int = 5
     return f"{kind} {year}: {sum(f.height for f in frames)} cases from {len(frames)} runs"
 
 
+# Wind direction ---------------------------------------------------------------------------------------------------
+#
+# A direction is kept as the vector it comes from, with ``x`` toward the east and ``y`` toward the north. Two vectors can
+# be averaged and drawn between, and two compass readings of 350 and 10 degrees can't.
+
+#: The first and last hour of the readings that a run's latest gap is taken from.
+_LATEST = (4, 6)
+
+
+def from_vector(degrees: np.ndarray, length=1.0) -> np.ndarray:
+    """``(2, ...)``: the vector of a wind from each direction."""
+    turned = np.radians(degrees)
+    return np.stack([np.sin(turned), np.cos(turned)]) * length
+
+
+def hourly_vectors(wind: np.ndarray, direction: np.ndarray) -> np.ndarray:
+    """``(2, hours, stations)`` in mph. A calm hour is a vector of no length, and one with a speed and no direction is
+    missing."""
+    return np.where(wind == 0, 0.0, from_vector(direction, wind)).astype(np.float32)
+
+
+def observed_vectors(hourly: np.ndarray, start: np.ndarray, width: int) -> np.ndarray:
+    """``(2, windows, stations)``: the mean wind vector over windows, by the rule of ``windows.observed``. A window that is
+    calm throughout has no direction and is missing."""
+    weight = np.ones(width + 1)
+    weight[[0, -1]] = 0.5
+    place = np.asarray(start)[:, None] + np.arange(width + 1)[None]
+    inside = (place[:, 0] >= 0) & (place[:, -1] < hourly.shape[1])
+    out = np.full((2, len(place), hourly.shape[2]), np.nan, dtype=np.float32)
+    block = hourly[:, place[inside]]  # 2, windows, readings, stations
+    there = np.isfinite(block[0])
+    share = np.maximum((there * weight[None, :, None]).sum(1), 1e-9)
+    mean = np.nansum(block * weight[None, None, :, None], axis=2) / share
+    good = (there.sum(1) >= width) & (np.hypot(*mean) > 0.05)
+    out[:, inside] = np.where(good, mean, np.nan)
+    return out
+
+
+def _gefs_from(values: np.ndarray, names: tuple[str, ...]) -> np.ndarray:
+    """``(2, times, points)``: the vector the GEFS mean wind comes from, out of ``(times, names, points)``."""
+    return -np.stack([values[:, names.index("u")], values[:, names.index("v")]])
+
+
+def blend_vectors(hours: np.ndarray, blend: np.ndarray, steps: np.ndarray, forecast: np.ndarray, first: int, last: int,
+                  width: int) -> np.ndarray:
+    """``(2, leads, points)``: NBM's wind vector over windows. As in ``blend_windows``, its difference from GEFS is what is
+    drawn between bulletins."""
+    out = np.full((2, last - first + 1, steps.shape[2]), np.nan, dtype=np.float32)
+    keep = (hours >= gefs.STEPS[0]) & (hours <= gefs.STEPS[-1])
+    hours, blend = hours[keep], blend[keep]
+    if len(hours) < 2:
+        return out
+    knots = np.concatenate([[first], hours]) if hours[0] > first else hours
+    line = windows.line_weights(knots, np.arange(first, last + 1), width)
+    at_hours = windows.line_weights(gefs.STEPS, np.minimum(hours, gefs.STEPS[-1] - 0.01), 0.01)
+    says = hourly_vectors(blend[:, 2], blend[:, 6] * 10)
+    here, over = _gefs_from(steps, gefs.NAMES), _gefs_from(forecast, FORECAST)
+    for k in (0, 1):
+        apart = says[k] - weigh(at_hours, here[k])
+        out[k] = line @ (np.concatenate([apart[:1], apart]) if len(knots) > len(hours) else apart) + over[k]
+    return out
+
+
+@dataclass(frozen=True)
+class Vanes:
+    """The kernel that carries NBM's wind vector, less that of GEFS, from the stations with bulletins to other points."""
+
+    kriging: Kriging
+    stations: np.ndarray
+
+    @classmethod
+    def fit(cls, table: pl.DataFrame, apart: list[np.ndarray], seed: int = 0) -> Vanes:
+        """``apart`` holds ``(2, leads, stations)`` differences from several runs. No observation is involved."""
+        held = np.flatnonzero(usable(table))
+        rng = np.random.default_rng(seed)
+        block = np.concatenate([a[:, rng.choice(a.shape[1], 3, replace=False)][:, :, held].reshape(-1, len(held)) for a in apart])
+        block = block[np.isfinite(block).mean(1) > 0.8]
+        whole = np.isfinite(block).all(0)
+        sites = Sites.of(table)[held]
+        fitted = Kriging.fit(sites[whole], block[:, whole].T, order=1, most=700)
+        blank = np.zeros((len(held), 1))
+        return cls(replace(fitted, sites=sites, noise=np.zeros(len(held)), values=blank), held)
+
+    def carry(self, blend: np.ndarray, forecast: np.ndarray, hidden: np.ndarray, to: tuple[np.ndarray, np.ndarray] | None = None,
+              ) -> np.ndarray:
+        """As ``Bulletins.carry``: ``(2, leads, stations)`` as their neighbors give it, or at the points of ``to``, which
+        holds the weights for them and their GEFS windows."""
+        over = _gefs_from(forecast, FORECAST)
+        there = over if to is None else _gefs_from(to[1], FORECAST)
+        out = np.full(there.shape, np.nan, dtype=np.float32)
+        left = (blend - over)[:, :, self.stations]
+        known = np.isfinite(left[0]).mean(1) > 0.2
+        if known.any():
+            for k in (0, 1):
+                values = settle(hidden, left[k][known].T.astype(float))
+                if to is None:
+                    out[k][np.ix_(known, self.stations)] = (hidden @ values).T
+                else:
+                    out[k][known] = (to[0] @ values).T
+        return out + there
+
+
+def _turned(root: str | Path, init: datetime, steps: np.ndarray, first: int, last: int, width: int,
+            ) -> tuple[np.ndarray, np.ndarray]:
+    """``(blend_vectors, forecast_windows)`` for one run of the store."""
+    forecast, held = forecast_windows(steps, first, last, width), _bulletins(root, init)
+    if held is None:
+        return np.full((2, last - first + 1, steps.shape[2]), np.nan, dtype=np.float32), forecast
+    return blend_vectors(*held, steps, forecast, first, last, width), forecast
+
+
+def fit_vanes(root: str | Path, runs: int = 40, width: int = 3) -> str:
+    root = Path(root)
+    have = [i for i in store.operational_inits() if store.path_of(root, "nbm", i).exists()]
+    first, last = BANDS[0][0], BANDS[3][1]
+    apart = []
+    for init in have[:: max(1, len(have) // runs)]:
+        steps = read_steps(root, "operational", init)
+        if steps is not None:
+            blend, forecast = _turned(root, init, steps, first, last, width)
+            apart.append((blend - _gefs_from(forecast, FORECAST))[:, :200])
+    made = Vanes.fit(pl.read_parquet(root / "stations.parquet"), apart)
+    files.save(root / "cases" / "vanes.npz", made)
+    k = made.kriging
+    return f"vanes: reach {k.reach:.0f} km, climb {k.climb:.0f} m, own {k.own:.2f}"
+
+
+def read_vanes(root: str | Path, table: pl.DataFrame) -> Vanes:
+    """``Vanes`` as positions in ``table``, as ``read_bulletins`` gives ``Bulletins``."""
+    held = files.load(Path(root) / "cases" / "vanes.npz")
+    every = pl.read_parquet(Path(root) / "stations.parquet")["id"].to_list()
+    place = {name: i for i, name in enumerate(table["id"].to_list())}
+    return replace(held, stations=np.array([place[every[int(i)]] for i in held.stations]))
+
+
+def vector_gap(steps: np.ndarray, seen: np.ndarray) -> np.ndarray:
+    """``(2, stations)``: the mean wind vector of the last three readings a caller has, less the forecast for them. ``seen`` is
+    ``(2, 3, stations)``: the readings at hours 4, 5, and 6 of the run."""
+    weights = windows.line_weights(gefs.STEPS, np.arange(_LATEST[0], _LATEST[1] + 1) - 0.005, 0.01)
+    of = np.stack([s - weigh(weights, g) for s, g in zip(seen, _gefs_from(steps, gefs.NAMES))])
+    count = np.isfinite(of).sum(1)
+    return np.where(count >= 2, np.nansum(of, axis=1) / np.maximum(count, 1), np.nan)
+
+
+def _direction_years(root: Path, year: int) -> tuple[Observations, np.ndarray]:
+    seen = Observations(root, [y for y in (year - 1, year, year + 1) if (root / "observations" / f"{y}.npz").exists()])
+    return seen, hourly_vectors(seen.values[:, 1], seen.values[:, 3])
+
+
+def build_direction(root: str | Path, kind: str, year: int, width: int = 3) -> str:
+    """Write the vectors that go with each row of one year of cases, in the same order, and what was known of the wind's
+    direction at each station when each run was issued."""
+    root = Path(root)
+    held = pl.read_parquet(root / "cases" / f"{kind}_{year}.parquet", columns=["station", "init", "lead"])
+    seen, hourly = _direction_years(root, year)
+    first, last = BANDS[0][0], BANDS[-1][1]
+    if kind == "operational":
+        vanes = files.load(root / "cases" / "vanes.npz")
+        hidden, _ = vanes.kriging.leave_one_out()
+    with np.load(root / "cases" / f"{kind}_{year}_state.npz") as state:
+        inits = state["init"]
+    out = {name: np.full(held.height, np.nan, np.float32) for name in ("y_x", "y_y", *(("nbm_x", "nbm_y", "far_x", "far_y") if kind == "operational" else ()))}
+    rows = {k: v for (k,), v in held.with_row_index("row").partition_by("init", as_dict=True).items()}
+    gaps = np.full((len(inits), 2, hourly.shape[2]), np.nan, np.float32)
+    for i, start in enumerate(inits):
+        init = EPOCH + timedelta(hours=int(start))
+        steps = read_steps(root, kind, init)
+        if steps is None:
+            continue
+        place = int(start) - seen.first
+        gaps[i] = vector_gap(steps, hourly[:, place + _LATEST[0] : place + _LATEST[1] + 1])
+        if int(start) not in rows:
+            continue
+        part = rows[int(start)]
+        row, who, at = part["row"].to_numpy(), part["station"].to_numpy(), part["lead"].to_numpy() - first
+        truth = observed_vectors(hourly, place + np.arange(first, last + 1), width)
+        out["y_x"][row], out["y_y"][row] = truth[:, at, who]
+        if kind == "operational":
+            near, forecast = _turned(root, init, steps, first, last, width)
+            far = vanes.carry(near, forecast, hidden)
+            out["nbm_x"][row], out["nbm_y"][row] = near[:, at, who]
+            out["far_x"][row], out["far_y"][row] = far[:, at, who]
+    held.with_columns(**{k: pl.Series(v) for k, v in out.items()}).write_parquet(
+        root / "cases" / f"{kind}_{year}_direction.parquet", compression="zstd")
+    np.savez_compressed(root / "cases" / f"{kind}_{year}_direction_state.npz", init=inits, gap=gaps)
+    return f"{kind} {year} direction: {np.isfinite(out['y_x']).mean():.2f} of {held.height} cases have one"
+
+
+def build_place_direction(root: str | Path, year: int, which: str = "places", width: int = 3) -> str:
+    """``build_direction`` for the cases of ``build_places``. Their outcome is one hour's reading."""
+    root = Path(root)
+    path = root / "cases" / f"{which}_{year}.parquet"
+    if not path.exists():
+        return f"{which} {year} direction: none"
+    held = pl.read_parquet(path, columns=["station", "init", "lead"]).with_row_index("row")
+    places = pl.read_parquet(root / f"{which}.parquet")
+    number = places.select("network", "id").with_row_index("station")
+    vanes = files.load(root / "cases" / "vanes.npz")
+    (hidden, _), (weights, _) = vanes.kriging.leave_one_out(), vanes.kriging.weights(Sites.of(places))
+    readings = _readings(root, which, year)
+    first, last = BANDS[0][0], store.PLACE_LEAD
+    out = {name: np.full(held.height, np.nan, np.float32) for name in ("y_x", "y_y", "nbm_x", "nbm_y")}
+    for (start,), part in held.partition_by("init", as_dict=True).items():
+        init = EPOCH + timedelta(hours=int(start))
+        steps, there = read_steps(root, "operational", init), read_steps(root, which, init)
+        near, forecast = _turned(root, init, steps, first, last, width)
+        carried = vanes.carry(near, forecast, hidden, (weights, forecast_windows(there, first, last, width)))
+        for (lead,), rows in part.partition_by("lead", as_dict=True).items():
+            seen = readings[init + timedelta(hours=int(lead) + (width - 1) // 2)]
+            seen = seen.join(number, on=["network", "id"], how="inner").select("station", "wind", "direction").unique("station")
+            both = rows.join(seen.with_columns(pl.col("station").cast(rows["station"].dtype)), on="station", how="left").sort("row")
+            row, who = both["row"].to_numpy(), both["station"].to_numpy()
+            speed, turned = (both[c].cast(pl.Float64).fill_null(float("nan")).to_numpy() for c in ("wind", "direction"))
+            out["y_x"][row], out["y_y"][row] = from_vector(turned, np.where(speed > 0, speed, np.nan) * MPH)
+            out["nbm_x"][row], out["nbm_y"][row] = carried[:, int(lead) - first, who]
+    held.drop("row").with_columns(**{k: pl.Series(v) for k, v in out.items()}).write_parquet(
+        root / "cases" / f"{which}_{year}_direction.parquet", compression="zstd")
+    return f"{which} {year} direction: {np.isfinite(out['y_x']).mean():.2f} of {held.height} cases have one"
+
+
+def build_direction_tally(root: str | Path, year: int, width: int = 3) -> str:
+    """Write one year's sums of the direction's sine and cosine, and of twice the direction's, for the climatology."""
+    root = Path(root)
+    seen = Observations(root, [y for y in (year, year + 1) if (root / "observations" / f"{y}.npz").exists()])
+    start = np.arange(hours_since(datetime(year, 1, 1)), hours_since(datetime(year + 1, 1, 1)))
+    x, y = observed_vectors(hourly_vectors(seen.values[:, 1], seen.values[:, 3]), start - seen.first, width)
+    long = np.hypot(x, y)
+    x, y = x / long, y / long
+    moments = {"x": x, "y": y, "x2": 2 * x * y, "y2": y * y - x * x}
+    np.savez_compressed(root / "tally" / f"{year}_direction.npz",
+                        **{k: climate.tally(start, v).astype(np.float32) for k, v in moments.items()})
+    return f"direction tally {year}: {int(np.isfinite(x).sum())} windows"
+
+
 def _readings(root: Path, which: str, year: int) -> dict[datetime, pl.DataFrame]:
     """The readings at one set of places by hour, for the runs of one year and the days after."""
     hours = [h for h in store.local_hours() if year <= h.year <= year + 1 and h < datetime(year + 1, 1, 15)]
@@ -387,8 +621,10 @@ def _readings(root: Path, which: str, year: int) -> dict[datetime, pl.DataFrame]
         held = pl.concat([pl.read_parquet(p) for p in paths]).drop("network") if paths else None
         names = pl.read_parquet(root / "cities.parquet").select("network", "id")
         return {} if held is None else {h: f for (h,), f in held.join(names, on="id").partition_by("hour", as_dict=True).items()}
-    paths = {h: root / "mesonet" / str(h.year) / f"{h:%Y%m%d%H}.parquet" for h in hours}
-    return {h: pl.read_parquet(p) for h, p in paths.items() if p.exists()}
+    read = lambda h: pl.read_parquet(p) if (p := root / "mesonet" / str(h.year) / f"{h:%Y%m%d%H}.parquet").exists() else None
+    # The files are many and small, and each waits on the network, not the processor.
+    with ThreadPoolExecutor(24) as pool:
+        return {h: held for h, held in zip(hours, pool.map(read, hours)) if held is not None}
 
 
 def build_places(root: str | Path, year: int, which: str = "places", width: int = 3) -> str:

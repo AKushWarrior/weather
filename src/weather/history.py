@@ -62,29 +62,41 @@ def _block(year: int, name: str, block: tuple[int, int, int]) -> np.ndarray | No
     return np.frombuffer(raw, "<i2").reshape(_HOURS, _HIGH, _WIDE)
 
 
-def _aorc(year: int, first: int, last: int, sites: Sites) -> np.ndarray:
-    """``(hours, 3, points)`` for hours ``first`` to ``last`` of a year: degrees C, m/s, and mm in the hour before."""
-    row, column = _cell(sites)
-    out = np.full((last - first + 1, 4, len(sites)), np.nan, np.float32)
-    wanted = {(int(r), int(c)) for r, c in zip(row // _HIGH, column // _WIDE)}
-    names = ("TMP_2maboveground", "UGRD_10maboveground", "VGRD_10maboveground", "APCP_surface")
-    asks = [(k, t, r, c) for t in range(first // _HOURS, last // _HOURS + 1) for r, c in wanted for k in range(4)]
+_NAMES = {"t": "TMP_2maboveground", "u": "UGRD_10maboveground", "v": "VGRD_10maboveground", "rain": "APCP_surface",
+          "sun": "DSWRF_surface"}
 
-    def read(ask: tuple[int, int, int, int]) -> None:
-        k, t, r, c = ask
-        held = _block(year, names[k], (t, r, c))
-        here = np.flatnonzero((row // _HIGH == r) & (column // _WIDE == c))
+
+def analysis(year: int, hours: np.ndarray, sites: Sites, names: tuple[str, ...] = ("t", "u", "v", "rain"), parallel: int = 12) -> np.ndarray:
+    """``(hours, names, points)`` at hours of a year, counted from its start: degrees C, m/s eastward and northward, mm in
+    the hour before, and watts of sunlight on a square meter."""
+    row, column = _cell(sites)
+    hours = np.asarray(hours)
+    out = np.full((len(hours), len(names), len(sites)), np.nan, np.float32)
+    block = row // _HIGH * (_COLUMNS // _WIDE + 1) + column // _WIDE
+    order = np.argsort(block, kind="stable")
+    held_by = np.split(order, np.flatnonzero(np.diff(block[order])) + 1)
+    asks = [(k, int(t), here) for t in np.unique(hours // _HOURS) for here in held_by for k in range(len(names))]
+
+    def read(ask: tuple[int, int, np.ndarray]) -> None:
+        k, t, here = ask
+        held = _block(year, _NAMES[names[k]], (t, int(row[here[0]]) // _HIGH, int(column[here[0]]) // _WIDE))
         if held is None:
             return
-        values = held[:, row[here] % _HIGH, column[here] % _WIDE].astype(np.float32)
-        values = np.where(values == _MISSING, np.nan, values * _SCALE)
-        begin = t * _HOURS
-        low, high = max(first, begin), min(last, begin + _HOURS - 1)
-        out[np.ix_(range(low - first, high - first + 1), [k], here)] = values[low - begin : high - begin + 1][:, None]
+        at = np.flatnonzero(hours // _HOURS == t)
+        values = held[(hours[at] % _HOURS)[:, None], row[here] % _HIGH, column[here] % _WIDE].astype(np.float32)
+        out[at[:, None], k, here] = np.where(values == _MISSING, np.nan, values * _SCALE)
 
-    with ThreadPoolExecutor(12) as pool:
+    with ThreadPoolExecutor(parallel) as pool:
         list(pool.map(read, asks))
-    return np.stack([out[:, 0] - 273.15, np.hypot(out[:, 1], out[:, 2]), out[:, 3]], axis=1)
+    if "t" in names:
+        out[:, names.index("t")] -= 273.15
+    return out
+
+
+def _aorc(year: int, first: int, last: int, sites: Sites) -> np.ndarray:
+    """``(hours, 3, points)`` for hours ``first`` to ``last`` of a year: degrees C, m/s, and mm in the hour before."""
+    out = analysis(year, np.arange(first, last + 1), sites)
+    return np.stack([out[:, 0], np.hypot(out[:, 1], out[:, 2]), out[:, 3]], axis=1)
 
 
 def _near(sites: Sites, held: Sites, good: np.ndarray, hide: np.ndarray) -> np.ndarray:
