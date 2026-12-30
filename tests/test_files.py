@@ -36,8 +36,10 @@ def test_the_local_layer_comes_back_the_same(tmp_path):
     n = 120
     sites = Sites(*(rng.uniform(low, high, n) for low, high in ((34, 44), (-104, -88), (100, 900), (-30, 30), (0, 20), (-60, 60))))
     trait, value = rng.normal(size=(n, 3)), rng.normal(size=(n, local.BASIS))
-    surface = local.Surface.fit(sites, trait, np.full(n, -1), np.full(n, local.SITED), value, np.full_like(value, 0.1))
+    network = np.where(np.arange(n) % 2, "RAWS", "airport").astype(object)
+    surface = local.Surface.fit(sites, trait, network, value, np.full_like(value, 0.1))
     files.save(tmp_path / "layer.npz", local.Local("t", surface, 1.5))
     back = files.load(tmp_path / "layer.npz")
     assert back.unknown == 1.5
     np.testing.assert_allclose(back.surface.at(sites, trait), surface.at(sites, trait))
+    np.testing.assert_allclose(back.surface.habits(network), surface.habits(network))

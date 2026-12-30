@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import cases, climate, dist, learn, local, store, urma
+from . import cases, climate, dist, drift, learn, local, store, urma
 from .cases import BAND_NAMES, usable
 from .config import TrainConfig
 from .learn import AWAY, OWN, Batch, Network
@@ -24,7 +24,7 @@ SEASON_START = 7  # A season runs from July 1, which keeps each winter whole.
 UNITS = {"t": "deg F", "wind": "mph", "wet": "nats"}
 #: In order: each is one step richer than the one before it, except that NBM stands beside the ladder. ``nbm`` is the
 #: station's own bulletin, corrected. ``nbm_carried`` is what a point without a bulletin gets from those around it.
-METHODS = ("climatology", "gefs_raw", "nbm", "nbm_carried", "stage_1", "stage_2", "stage_3", "stage_4")
+METHODS = ("climatology", "gefs_raw", "nbm", "nbm_carried", "stage_1", "stage_2", "stage_3", "stage_4", "model")
 
 
 def season(hours: np.ndarray) -> np.ndarray:
@@ -91,14 +91,30 @@ def load_state(root: str | Path, kinds: dict[str, list[int]], keep: np.ndarray) 
             path = Path(root) / "cases" / f"{kind}_{year}_state.npz"
             if path.exists():
                 with np.load(path) as held:
-                    parts.append((held["init"], held["gap"], held["error"]))
-        init, gap, error = (np.concatenate([p[k] for p in parts]) for k in range(3))
-        near, far = cases.recent_errors(init, error, 5.0), cases.recent_errors(init, error, 20.0)
-        columns = [gap[:, 0], gap[:, 1], near[:, 0], far[:, 0], near[:, 1], far[:, 1]]
-        times.append(init), out.append(np.stack(columns, axis=-1)[:, keep])
+                    parts.append((held["init"], held["gap"]))
+        init, gap = (np.concatenate([p[k] for p in parts]) for k in range(2))
+        times.append(init), out.append(gap.transpose(0, 2, 1)[:, keep])
     times, out = np.concatenate(times), np.concatenate(out)
     order = np.argsort(times)
     return times[order], out[order].astype(np.float32)
+
+
+def load_contrasts(root: str | Path, years: list[int]) -> tuple[np.ndarray, np.ndarray]:
+    """``(runs, contrasts)`` for ``drift``, in order of time."""
+    init, seen = [], []
+    for year in years:
+        path = Path(root) / "cases" / f"operational_{year}_contrast.npz"
+        if path.exists():
+            with np.load(path) as held:
+                init.append(held["init"]), seen.append(held["seen"])
+    return np.concatenate(init), np.concatenate(seen)
+
+
+def settled(batch: Batch, found: drift.Drift, contrasts: tuple[np.ndarray, np.ndarray]) -> Batch:
+    """The cases with every revision of NBM brought to the reference."""
+    init, seen = contrasts
+    drift.settle(batch.frame, np.searchsorted(init, batch.frame["init"]), found.excess(init, seen))
+    return batch
 
 
 def load_tallies(root: str | Path, years: list[int], keep: np.ndarray) -> dict[str, np.ndarray]:
@@ -170,20 +186,22 @@ def forecasts(pooled: learn.Pooled, variable: str, batch: Batch, network: Networ
             "stage_2": (stages["second"].astype(float), stages["second_scale"].astype(float)),
             "stage_3": (stages["location"].astype(float), stages["scale"].astype(float))}
     out = {}
+    felt = learn.as_range(variable, y)
     for name, (where, scale) in held.items():
         middle = dist.QUANTILE[variable](0.5, where, scale)
-        share = dist.CDF[variable](y, where, scale)
+        share = dist.CDF[variable](felt, where, scale)
         out[name] = {"score": dist.CRPS[variable](y, where, scale)[0], "error": np.abs(y - middle),
                      "inside": ((share >= 0.1) & (share <= 0.9)).astype(float)}
     score, error, inside = (np.empty(len(y)) for _ in range(3))
     where, scale = held["stage_3"]
     for at in range(0, len(y), 200_000):
         cut = slice(at, at + 200_000)
-        q = learn.quantiles(variable, where[cut], scale[cut], lead[cut], fitted.shape["trees"])
+        levels = fitted.shape.levels(variable, where[cut], scale[cut], lead[cut], batch.mode[cut])
+        q = learn.quantiles(variable, where[cut], scale[cut], levels)
         low, middle, high = dist.at_levels(q, (0.1, 0.5, 0.9))
         score[cut] = dist.quantile_crps(y[cut], q)
         error[cut] = np.abs(y[cut] - middle)
-        inside[cut] = (y[cut] >= low) & (y[cut] <= high)
+        inside[cut] = (felt[cut] >= low) & (felt[cut] <= high)
     out["stage_4"] = {"score": score, "error": error, "inside": inside}
     return out
 
@@ -252,14 +270,18 @@ def experiment(root: str | Path, config: TrainConfig, test: tuple[int, int], var
     # A window can start 16 days after its run. The gap keeps the last training window ahead of the first test run.
     past = load(root, "reforecast", kinds["reforecast"], keep, runs, 0, cutoff, past_share, 1)
     recent = load(root, "operational", list(range(2020, last + 1)), keep, runs, 0, cutoff, share, 2)
+    contrasts = load_contrasts(root, kinds["operational"])
+    before = contrasts[0] < cutoff
+    revised = drift.Drift.fit(contrasts[0][before], contrasts[1][before])
     trained = lambda b: b[~hidden[b.point]]
-    past, recent = assign(trained(past), 3), assign(trained(recent), 4)
+    past, recent = assign(trained(past), 3), assign(settled(trained(recent), revised, contrasts), 4)
     near, late = split_late(recent.frame["init"], cutoff, config.gap_days)
     recent, late = recent[near], late[near]
     tallies = load_tallies(root, list(range(2000, last)), keep)
     log(f"{len(past):,} reforecast and {len(recent):,} operational cases, {len(stations)} stations")
     pooled, network = learn.train(table, stations, past, recent, state, tallies, late, config, variables, log)
-    checked = load(root, "operational", list(range(last, test[1] + 2)), keep, runs, begin, end, 1.0)
+    pooled.drift = revised
+    checked = settled(load(root, "operational", list(range(last, test[1] + 2)), keep, runs, begin, end, 1.0), revised, contrasts)
     checked.mode = np.where(hidden[checked.point], AWAY, OWN).astype(np.int8)
     checked = learn.read_by_mode(checked)
     group = np.where(hidden[checked.point], "unseen", "seen")
@@ -274,16 +296,17 @@ def _nearest(to: Sites, held: Sites) -> np.ndarray:
     return np.concatenate([to[i : i + 1000].distance(held).argmin(1) for i in range(0, len(to), 1000)])
 
 
-def _joined(a: Batch, b: Batch, shift: int) -> Batch:
-    """Two batches as one, where the points of the second are numbered after the ``shift`` points of the first."""
+def _joined(parts: list[Batch], shifts: list[int]) -> Batch:
+    """Several batches as one, where the points of each are numbered from its shift."""
     names = ("init", "lead", "speed", "y_t", "y_wind")
-    return Batch({k: np.concatenate([a.frame[k], b.frame[k]]) for k in names}, np.concatenate([a.point, b.point + shift]),
-                 np.concatenate([a.mode, b.mode]), np.concatenate([a.run, b.run]))
+    return Batch({k: np.concatenate([b.frame[k] for b in parts]) for k in names},
+                 np.concatenate([b.point + shift for b, shift in zip(parts, shifts)]),
+                 np.concatenate([b.mode for b in parts]), np.concatenate([b.run for b in parts]))
 
 
 @dataclass
 class Apart:
-    """What ``local`` learns from: the places of the store and the airports, side by side.
+    """What ``local`` learns from: the airports and the places of every set in ``store.PLACE_SETS``, one after another.
 
     Airports take part as places too. Their readings are forecast as if the airport were not in the network, and what
     remains is what an ordinary airport leaves.
@@ -292,15 +315,18 @@ class Apart:
     root: Path
     pooled: learn.Pooled
     keep: np.ndarray
-    airports: int
+    #: The sets held, airports first, and the position of the first place of each.
+    sets: list[str]
+    first: list[int]
     sites: Sites
     trait: np.ndarray
-    kind: np.ndarray
+    #: The network of each place, and the cluster of airports it is nearest to.
     network: np.ndarray
     block: np.ndarray
     unseen: np.ndarray
     years: list[int]
     runs: np.ndarray
+    contrasts: tuple[np.ndarray, np.ndarray]
     networks: list[learn.Network]
 
     @classmethod
@@ -310,74 +336,106 @@ class Apart:
         root = Path(root)
         every = pl.read_parquet(root / "stations.parquet")
         keep = usable(every)
-        table, places = every.filter(pl.Series(keep)), pl.read_parquet(root / "places.parquet")
+        table = every.filter(pl.Series(keep))
         hidden, number = clusters(table, share, config.seed), cluster_numbers(table, config.seed)
-        near = _nearest(Sites.of(places), Sites.of(table))
-        both = pl.concat([table, places], how="diagonal")
+        sets = ["airports", *(s for s in store.PLACE_SETS if (root / f"{s}.parquet").exists())]
+        tables = [table.with_columns(network=pl.lit(local.AT_AIRPORTS)), *(pl.read_parquet(root / f"{s}.parquet") for s in sets[1:])]
+        both = pl.concat(tables, how="diagonal")
         sites, m = Sites.of(both), len(table)
-        kinds, habit = local.kind_of(places["network"].to_list())
+        near = np.concatenate([np.arange(m), _nearest(sites[np.arange(m, len(both))], Sites.of(table))])
         years = list(range(2020, last + 1))
         runs, state = load_state(root, {"operational": years}, keep)
         with np.load(root / "atlas.npz") as atlas:
             trait, _ = local.traits(both, urma.stands_out({k: atlas[k] for k in urma.VARIABLES}, sites.latitude,
                                                           sites.longitude))
-        networks = [pooled.network(learn.Ground.of(table), np.where(hidden, -1, np.arange(m)), state),
-                    pooled.network(learn.Ground.of(places), np.full(len(places), -1), state)]
-        return cls(root, pooled, keep, m, sites, trait, np.concatenate([np.full(m, local.AIRPORT), kinds]),
-                   np.concatenate([np.full(m, -1), habit]), np.concatenate([number, number[near]]),
-                   np.concatenate([hidden, hidden[near]]), years, runs, networks)
+        index = [np.where(hidden, -1, np.arange(m)), *(np.full(len(t), -1) for t in tables[1:])]
+        networks = [pooled.network(learn.Ground.of(t), i, state) for t, i in zip(tables, index)]
+        first = np.cumsum([0, *(len(t) for t in tables[:-1])]).tolist()
+        return cls(root, pooled, keep, sets, first, sites, trait, np.array(both["network"].to_list(), dtype=object), number[near],
+                   hidden[near], years, runs, load_contrasts(root, years), networks)
 
-    def read(self, first: int, last: int, share: float) -> tuple[Batch, dict[str, tuple[np.ndarray, np.ndarray]]]:
+    def read(self, begin: int, end: int, share: float) -> tuple[Batch, dict[str, tuple[np.ndarray, np.ndarray]]]:
         """Cases one to three days ahead, and what the pooled model says of each. Airports are half as many."""
-        at = load(self.root, "operational", self.years, self.keep, self.runs, first, last, share / 2, 5)
-        at = at[at.frame["lead"] <= PLACE_LEAD]
-        for near_name, far_name in zip(cases.BLEND, cases.FAR):
-            at.frame[near_name] = at.frame.pop(far_name)
-        everywhere = np.ones(len(self.sites) - self.airports, bool)
-        off = load(self.root, "places", self.years, everywhere, self.runs, first, last, share, 6)
-        at.mode[:], off.mode[:] = AWAY, AWAY
+        parts = []
+        for k, name in enumerate(self.sets):
+            if k == 0:
+                batch = load(self.root, "operational", self.years, self.keep, self.runs, begin, end, share / 2, 5)
+                batch = batch[batch.frame["lead"] <= PLACE_LEAD]
+                for near_name, far_name in zip(cases.BLEND, cases.FAR):
+                    batch.frame[near_name] = batch.frame.pop(far_name)
+            else:
+                size = (self.first + [len(self.sites)])[k + 1] - self.first[k]
+                batch = load(self.root, name, self.years, np.ones(size, bool), self.runs, begin, end, share, 5 + k)
+            batch.mode[:] = AWAY
+            parts.append(settled(batch, self.pooled.drift, self.contrasts))
         said = {}
         for variable in local.VARIABLES:
-            parts = [learn.answer(self.pooled, variable, b, n)[:2] for b, n in zip((at, off), self.networks)]
-            said[variable] = tuple(np.concatenate(p).astype(float) for p in zip(*parts))
-        return _joined(at, off, self.airports), said
+            held = [learn.answer(self.pooled, variable, b, n)[:2] for b, n in zip(parts, self.networks)]
+            said[variable] = tuple(np.concatenate(p).astype(float) for p in zip(*held))
+        return _joined(parts, self.first), said
 
-    def fit(self, end: int, share: float, log=print) -> dict[str, local.Local]:
+    def fit(self, end: int, share: float, log=print) -> tuple[dict[str, local.Local], dict[str, local.Lessons]]:
         batch, said = self.read(0, end, share)
-        log(f"{len(batch):,} cases at {self.airports} airports and {len(self.sites) - self.airports} other places")
+        log(f"{len(batch):,} cases at {', '.join(f'{b - a} {s}' for s, a, b in zip(self.sets, self.first, [*self.first[1:], len(self.sites)]))}")
         some = ~self.unseen[batch.point]
-        return {v: local.fit(v, batch[some], batch.frame[f"y_{v}"][some], said[v][0][some], said[v][1][some], self.sites,
-                             self.trait, self.network, self.kind, self.block, log) for v in local.VARIABLES}
+        made, taught = {}, {}
+        for v in local.VARIABLES:
+            held = (batch[some], batch.frame[f"y_{v}"][some], said[v][0][some], said[v][1][some])
+            taught[v] = local.Lessons.of(v, *held, self.sites.longitude)
+            made[v] = local.fit(v, taught[v], *held, self.sites, self.trait, self.network, self.block, log)
+        return made, taught
+
+
+def habits_alone(lessons: local.Lessons, network: np.ndarray) -> np.ndarray:
+    """The average coefficients of each network's places, for every place. The layer has to beat this to have learned
+    anything about places."""
+    out = np.zeros((len(network), local.BASIS))
+    for name in set(network[lessons.kept]) - {local.AT_AIRPORTS}:
+        out[network == name] = lessons.value[network[lessons.kept] == name].mean(0)
+    return out
 
 
 def local_experiment(root: str | Path, pooled: learn.Pooled, config: TrainConfig, test: tuple[int, int], share: float = 0.3,
-                     log=print) -> tuple[dict[str, local.Local], pl.DataFrame]:
+                     log=print) -> tuple[dict[str, local.Local], pl.DataFrame, dict]:
     """Fit ``local`` on the seasons before the first of ``test`` and score it through the last of them.
 
-    ``pooled`` has to come from ``experiment`` for the same seasons.
+    ``pooled`` has to come from ``experiment`` for the same seasons. Besides the layer and the sums, this returns the
+    lessons of both spans with what describes the places, so the surface can be studied without the cases.
+
+    A reading holds the instrument too, so the layer is scored with its network's habit added (``local``) and against
+    the pooled model with the network's average difference (``habit``). ``bare`` is the layer without the habit.
     """
     held = Apart.of(root, pooled, config, test[1] + 1, config.unseen)
     log("network carried")
     begin, end = season_start(test[0]), season_start(test[1] + 1)
-    made = held.fit(begin - 24 * config.gap_days, share, log)
+    made, taught = held.fit(begin - 24 * config.gap_days, share, log)
     checked, said = held.read(begin, end, 1.0)
-    names = np.array(["airport", "sited", "loose"])[held.kind[checked.point]]
+    studied = {"network": held.network.astype(str), "unseen": held.unseen, "block": held.block, "trait": held.trait,
+               **{f"site_{f}": getattr(held.sites, f) for f in Sites.__dataclass_fields__}}
+    names = np.array(local.KINDS)[local.kind_of(held.network)]
     out = []
     for variable, layer in made.items():
         where, scale = said[variable]
         y = checked.frame[f"y_{variable}"].astype(float)
-        moved = layer.move(checked, held.sites.longitude, layer.surface.at(held.sites, held.trait), where, scale)
-        for method, (a, b) in {"pooled": (where, scale), "local": moved}.items():
+        later = local.Lessons.of(variable, checked, y, where, scale, held.sites.longitude)
+        for span, lessons in (("train", taught[variable]), ("test", later)):
+            studied |= {f"{variable}_{span}_{f}": getattr(lessons, f) for f in ("kept", "value", "noise", "square")}
+        place = layer.surface.at(held.sites, held.trait)
+        ways = {"habit": habits_alone(taught[variable], held.network), "bare": place,
+                "local": place + layer.surface.habits(held.network)}
+        for method in ("pooled", *ways):
+            a, b = (where, scale) if method == "pooled" else layer.move(checked, held.sites.longitude, ways[method], where, scale)
             cdf, middle = dist.CDF[variable](y, a, b), dist.QUANTILE[variable](0.5, a, b)
             frame = pl.DataFrame({
-                "week": checked.frame["init"] // 168, "place": checked.point, "kind": names,
-                "group": np.where(held.unseen[checked.point], "unseen", "seen"), "blend": np.ones(len(y), bool),
+                "week": checked.frame["init"] // 168, "place": checked.point,
                 "score": dist.CRPS[variable](y, a, b)[0], "error": np.abs(y - middle), "lean": y - middle,
                 "inside": ((cdf >= 0.1) & (cdf <= 0.9)).astype(float)})
-            out.append(frame.filter(pl.col("score").is_finite()).group_by("week", "place", "kind", "group", "blend").agg(
+            out.append(frame.filter(pl.col("score").is_finite()).group_by("week", "place").agg(
                 pl.len().alias("n"), pl.col("score", "error", "lean", "inside").sum(),
             ).with_columns(method=pl.lit(method), variable=pl.lit(variable)))
-    return made, pl.concat(out)
+    describe = pl.DataFrame({"place": np.arange(len(names)), "kind": names, "network": held.network.astype(str),
+                             "group": np.where(held.unseen, "unseen", "seen")})
+    return made, pl.concat(out).join(describe.with_columns(pl.col("place").cast(out[0]["place"].dtype)), on="place"), studied
 
 
 def choose(sums: pl.DataFrame) -> tuple[dict[str, str], dict[str, tuple[int, ...]]]:
@@ -404,19 +462,28 @@ def choose(sums: pl.DataFrame) -> tuple[dict[str, str], dict[str, tuple[int, ...
     return stage, bands
 
 
-def comparisons(sums: pl.DataFrame, stage: dict[str, str]) -> pl.DataFrame:
-    """The model against each simpler forecast, over all leads and in each band."""
-    rows = []
+def with_model(sums: pl.DataFrame, stage: dict[str, str], bands: dict[str, tuple[int, ...]]) -> pl.DataFrame:
+    """``sums`` with one more method, ``model``: what a caller gets, which is the stage kept for each variable, and
+    calibrated NBM in the lead bands given to it."""
+    out = [sums]
     for variable, kept in stage.items():
-        for group in ("seen", "unseen"):
-            part = sums.filter(pl.col("variable") == variable, pl.col("group") == group)
-            for than in ("climatology", "gefs_raw", "nbm", "nbm_carried", "stage_1"):
-                for b, name in [(None, "all"), *enumerate(BAND_NAMES)]:
-                    here = part if b is None else part.filter(pl.col("band") == b)
-                    found = compare(here, kept, than)
-                    if found["weeks"] >= 8 and than != kept:
-                        rows.append({"variable": variable, "group": group, "than": than, "lead": name, **found})
-    return pl.DataFrame(rows)
+        part = sums.filter(pl.col("variable") == variable)
+        lent = pl.col("band").is_in(list(bands.get(variable, ()))) & pl.col("blend")
+        own = pl.when(pl.col("group") == "seen").then(pl.lit("nbm")).otherwise(pl.lit("nbm_carried"))
+        out.append(part.filter(pl.col("method") == pl.when(lent).then(own).otherwise(pl.lit(kept))).with_columns(method=pl.lit("model")))
+    return pl.concat(out)
+
+
+def comparisons(sums: pl.DataFrame) -> pl.DataFrame:
+    """``model`` against each simpler forecast, over all leads and in each band."""
+    rows = []
+    for (variable, group), part in sums.group_by("variable", "group", maintain_order=True):
+        for than in ("climatology", "gefs_raw", "nbm", "nbm_carried", "stage_1"):
+            for b, name in [(None, "all"), *enumerate(BAND_NAMES)]:
+                found = compare(part if b is None else part.filter(pl.col("band") == b), "model", than)
+                if found["weeks"] >= 8:
+                    rows.append({"variable": variable, "group": group, "than": than, "lead": name, **found})
+    return pl.DataFrame(rows).sort("variable", "group", maintain_order=True)
 
 
 def fit_all(root: str | Path, config: TrainConfig, share: float = 1.0, past_share: float = 0.5, log=print) -> learn.Pooled:
@@ -429,12 +496,15 @@ def fit_all(root: str | Path, config: TrainConfig, share: float = 1.0, past_shar
     runs, state = load_state(root, kinds, keep)
     end = int(runs.max()) + 1
     past = assign(load(root, "reforecast", kinds["reforecast"], keep, runs, 0, end, past_share, 1), 3)
-    recent = assign(load(root, "operational", kinds["operational"], keep, runs, 0, end, share, 2), 4)
+    contrasts = load_contrasts(root, kinds["operational"])
+    revised = drift.Drift.fit(*contrasts)
+    recent = assign(settled(load(root, "operational", kinds["operational"], keep, runs, 0, end, share, 2), revised, contrasts), 4)
     near, late = split_late(recent.frame["init"], end, config.gap_days)
     recent, late = recent[near], late[near]
     everyone = np.arange(len(table))
     pooled, _ = learn.train(table, everyone, past, recent, state, load_tallies(root, list(store.YEARS), keep), late, config,
                             log=log)
+    pooled.drift = revised
     if (Path(root) / "places.parquet").exists():
-        pooled.local = Apart.of(root, pooled, config, 2026, 0.0).fit(end, 0.5 * share, log)
+        pooled.local = Apart.of(root, pooled, config, 2026, 0.0).fit(end, 0.5 * share, log)[0]
     return pooled

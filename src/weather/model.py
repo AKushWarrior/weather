@@ -10,11 +10,11 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import cases, dist, files, gefs, history, learn, live, local, onsite, terrain
+from . import cases, dist, drift, files, gefs, history, learn, live, local, onsite, terrain
 from .cases import BLEND, FORECAST
 from .config import TrainConfig
 from .grid import Sampler
-from .learn import OWN, Batch, Ground, Network, Normals, Pooled
+from .learn import AWAY, OWN, Batch, Ground, Network, Normals, Pooled
 from .onsite import Correction
 from .place import Sites
 from .report import Report
@@ -123,7 +123,7 @@ class WeatherModel:
         take = lambda name: np.concatenate([table[name].to_numpy(), self.points[name].to_numpy()])
         sampler = Sampler(take("latitude"), take("longitude"))
         live.check_version(run, sampler, take("model_height"))
-        steps = cases.to_us(gefs.operational(run, sampler, live.steps_for(lead, width)))
+        steps = cases.to_us(gefs.operational(run, sampler, live.steps_for(lead, width, run)))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # leads that were not asked for have no steps
             windows = cases.forecast_windows(steps, first, last, width)[lead - first]
@@ -139,7 +139,7 @@ class WeatherModel:
                 continue
             if variable in self.apart:
                 where, scale = self.pooled.local[variable].move(batch, ground.sites.longitude, self.apart[variable], where, scale)
-            q = dist.QUANTILE[variable](levels, where[:, None], scale[:, None]).reshape(len(lead), n, -1)
+            q = learn.quantiles(variable, where, scale, levels).reshape(len(lead), n, -1)
             out[variable] = Distribution(q + self.correction.shift[None, :, None] if variable == "t"
                                          else q * self.correction.ratio[None, :, None])
         return Forecast(issue, run, times, out["t"], out["wind"], out["wet"])
@@ -167,15 +167,20 @@ class WeatherModel:
             raise LookupError(f"the GEFS run of {run:%Y-%m-%d %H}Z lacks steps these times need. Ask with an issue_time six "
                               "hours earlier.")
         point = np.tile(np.arange(n), len(lead))
-        return Batch(frame, point, np.full(len(point), OWN, np.int8), np.zeros(len(point), int))
+        return Batch(frame, point, np.where(self.index >= 0, OWN, AWAY).astype(np.int8)[point], np.zeros(len(point), int))
 
     def _blend(self, run: datetime, steps: np.ndarray, windows: np.ndarray, lead: np.ndarray, m: int,
                sites: Sites) -> np.ndarray:
         """NBM at the locations, carried from the stations with bulletins."""
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            at_stations = live.blend(run, self.pooled.table, steps, cases.BANDS[0][0], cases.BANDS[-1][1],
-                                     self.config.window)[lead - cases.BANDS[0][0]]
+            at_stations, contrast = live.blend(run, self.pooled.table, steps, cases.BANDS[0][0], cases.BANDS[-1][1],
+                                               self.config.window)
+        at_stations = at_stations[lead - cases.BANDS[0][0]]
+        columns = {name: at_stations[:, k] for k, name in enumerate(BLEND)} | {"lead": lead[:, None]}
+        excess = self.pooled.drift.excess(np.array([cases.hours_since(run)]), contrast[None])
+        drift.settle(columns, np.zeros((len(lead), 1), int), excess)
+        at_stations = np.stack([columns[name] for name in BLEND], axis=1)
         held = self.pooled.bulletins
         weights = [k.weights(sites)[0] for k in held.kriging]
         out = held.carry(at_stations, windows[:, :, :m], held.hidden(), (weights, windows[:, :, m:]))

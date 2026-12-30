@@ -37,18 +37,34 @@ def test_a_trait_and_a_network_habit_are_told_apart():
     rng = np.random.default_rng(1)
     n = 500
     sites, trait = _sites(rng, n), rng.normal(size=(n, 5))
-    network = rng.integers(-1, 3, n)
-    kind = np.where(network < 0, local.SITED, local.LOOSE)
-    habit = np.array([2.0, -1.0, 0.5, 0.0])[network]
+    habit = {"airport": 0.0, "RAWS": 2.0, "AQS": -1.0, "HADS": 0.5}
+    network = rng.choice(np.array(list(habit), dtype=object), n)
+    # One network stands on its own kind of ground, as RAWS does on ridges.
+    trait[network == "RAWS", 0] += 1.5
+    adds = np.array([habit[name] for name in network])
     slope = np.array([1.5, 0, 0, -0.7, 0])
     noise = np.full((n, 2), 0.05)
-    value = np.stack([trait @ slope + habit, -(trait @ slope) + habit], axis=1) + rng.normal(size=(n, 2)) * np.sqrt(0.05)
-    made = local.Surface.fit(sites, trait, network, kind, value, noise, most=300)
+    value = np.stack([trait @ slope + adds, -(trait @ slope) + adds], axis=1) + rng.normal(size=(n, 2)) * np.sqrt(0.05)
+    made = local.Surface.fit(sites, trait, network, value, noise, most=300)
     to, there = _sites(rng, 200), rng.normal(size=(200, 5))
     said = made.at(to, there)
     # A place asked for has no sensor, so no network's habit is in the answer.
     np.testing.assert_allclose(said[:, 0], there @ slope, atol=0.5)
     np.testing.assert_allclose(said[:, 1], -(there @ slope), atol=0.5)
+    names = np.array(["RAWS", "airport", "HADS", "one never seen"], dtype=object)
+    np.testing.assert_allclose(made.habits(names)[:, 0], [2.0, 0.0, 0.5, 0.0], atol=0.3)
+
+
+def test_a_well_measured_coefficient_is_not_smoothed_like_a_noisy_one():
+    rng = np.random.default_rng(2)
+    n = 300
+    sites, trait = _sites(rng, n), rng.normal(size=(n, 2))
+    network = rng.choice(np.array(["airport", "AQS"], dtype=object), n)
+    noise = np.stack([np.full(n, 0.01), np.full(n, 4.0)], axis=1)
+    value = np.stack([trait[:, 0] + (network == "AQS"), np.zeros(n)], axis=1) + rng.normal(size=(n, 2)) * np.sqrt(noise)
+    made = local.Surface.fit(sites, trait, network, value, noise, most=200)
+    assert abs(made.habits(np.array(["AQS"], dtype=object))[0, 0] - 1) < 0.15
+    assert np.abs(made.at(sites, trait)[:, 1]).max() < 1
 
 
 def test_moving_a_forecast():
@@ -59,7 +75,6 @@ def test_moving_a_forecast():
     assert moved.tolist() == [15.0, 2.5] and wide.tolist() == [3.0, 0.5]
 
 
-def test_kinds_and_habits():
-    kind, habit = local.kind_of(["RAWS", "APRSWXNET", "CRN", "MesoWest", "APRSWXNET"])
-    assert kind.tolist() == [local.SITED, local.LOOSE, local.SITED, local.LOOSE, local.LOOSE]
-    assert habit.tolist() == [-1, 0, -1, 1, 0]
+def test_kinds():
+    kind = local.kind_of(np.array(["RAWS", "APRSWXNET", "airport", "AQS", "MesoWest"], dtype=object))
+    assert [local.KINDS[k] for k in kind] == ["sited", "loose", "airport", "monitor", "loose"]

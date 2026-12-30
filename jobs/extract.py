@@ -87,9 +87,17 @@ def atlas_part(season: int, part: int, hours: list):
     return _timed(store.write_atlas, season, part, hours)
 
 
+# EPA serves each year as one file, slowly, so few are asked for at once.
+@app.function(image=image, volumes=MOUNT, cpu=2, memory=32768, timeout=3600, retries=2, max_containers=4)
+def monitors(year: int):
+    from weather import store
+
+    return _timed(store.write_airquality, year)
+
+
 @app.local_entrypoint()
 def local(only: str = "", limit: int = 0):
-    """Readings from MADIS and sums for the atlas. ``--only`` takes ``mesonet`` or ``atlas``."""
+    """Readings from MADIS and EPA, and sums for the atlas. ``--only`` takes ``mesonet``, ``airquality``, or ``atlas``."""
     import time
 
     from weather import store
@@ -98,6 +106,8 @@ def local(only: str = "", limit: int = 0):
     if only in ("", "mesonet"):
         parts = [hours[i : i + 10] for i in range(0, len(hours), 10)][: limit or None]
         calls.append(("mesonet", local_readings.map(parts, return_exceptions=True, order_outputs=False)))
+    if only in ("", "airquality"):
+        calls.append(("airquality", monitors.map(range(2020, 2027), return_exceptions=True, order_outputs=False)))
     if only in ("", "atlas"):
         seasons = {}
         for h in hours:
@@ -131,7 +141,7 @@ def ground(latitude: list, longitude: list):
 
 
 @app.function(image=image, volumes=MOUNT, cpu=4, memory=32768, timeout=3600)
-def settle_places(step: str, table=None, described=None):
+def settle_places(step: str, table=None, described=None, which: str = "places"):
     from pathlib import Path
 
     import polars as pl
@@ -142,9 +152,9 @@ def settle_places(step: str, table=None, described=None):
     if step == "atlas":
         done = store.merge_atlas(ROOT)
     elif step == "pick":
-        return store.pick_places(ROOT)
+        return store.pick_cities(ROOT) if which == "cities" else store.pick_places(ROOT)
     elif step == "places":
-        done = store.write_places(ROOT, table, described)
+        done = store.write_places(ROOT, table, described, which)
     else:
         path = Path(ROOT) / "stations.parquet"
         held = pl.read_parquet(path).with_columns(
@@ -166,8 +176,9 @@ def _described(table):
 
 
 @app.local_entrypoint()
-def places(steps: str = "atlas,stations,pick,forecast"):
-    """Choose the MADIS stations to learn from, describe their ground, and read GEFS there."""
+def places(steps: str = "atlas,stations,pick,forecast", which: str = "places"):
+    """Choose the places to learn from, describe their ground, and read GEFS there. ``--which`` takes ``places`` (MADIS)
+    or ``cities`` (EPA)."""
     import io
     import time
 
@@ -183,18 +194,18 @@ def places(steps: str = "atlas,stations,pick,forecast"):
         done = settle_places.remote("stations", None, _described(held))
         print(f"{done.height} stations described again, {time.time() - start:.0f} s", flush=True)
     if "pick" in steps:
-        picked = settle_places.remote("pick")
+        picked = settle_places.remote("pick", which=which)
         print(f"{picked.height} places picked", flush=True)
-        done = settle_places.remote("places", picked, _described(picked))
+        done = settle_places.remote("places", picked, _described(picked), which)
         print(f"{done.height} kept, {time.time() - start:.0f} s", flush=True)
         print(done.group_by("network").len().sort("len", descending=True).head(14), flush=True)
     if "forecast" in steps:
         wall = cpu = lost = 0.0
-        asks = [("places", i) for i in store.operational_inits()]
+        asks = [(which, i) for i in store.operational_inits()]
         for r in forecast.starmap(asks, return_exceptions=True, order_outputs=False):
             if isinstance(r, Exception):
                 lost += 1
-                print(f"places failed: {str(r)[:200]}", flush=True)
+                print(f"{which} failed: {str(r)[:200]}", flush=True)
             else:
                 wall, cpu = wall + r["wall"], cpu + r["cpu"]
         print(f"{len(asks)} runs, {lost:.0f} failed, {wall / len(asks):.0f} s and {cpu / len(asks):.0f} processor s each, "

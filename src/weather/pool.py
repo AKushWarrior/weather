@@ -10,14 +10,14 @@ import dataclasses
 import hashlib
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 
 from . import files, learn, net, urma, validate
-from .cases import BAND_NAMES, EPOCH, read_bulletins
+from .cases import BAND_NAMES, read_bulletins
 from .config import TrainConfig
 from .place import Sites
 from .report import NAMES, Report
@@ -27,8 +27,9 @@ RELEASE = "https://github.com/AKushWarrior/weather/releases/download/store-1"
 FITTED = "pooled-1.npz"
 #: ``urma.relief`` in half precision.
 RELIEF = "atlas-1.npz"
-#: The seasons read once, after every choice was made: July 2024 to December 2026.
-FINAL = (2024, 2026)
+#: Seasons on which stages are chosen, and the two that were read once, after every choice was made. Each is forecast by
+#: a model trained on the seasons before it. A season runs from July of its year through June of the next.
+DEVELOPMENT, FINAL = (2021, 2022, 2023), (2024, 2025)
 
 
 def key_of(config: TrainConfig) -> str:
@@ -74,27 +75,27 @@ def atlas(config: TrainConfig, sites: Sites) -> np.ndarray:
         return urma.GRID.at(held["relief"].astype(np.float32), sites.latitude, sites.longitude).T
 
 
-def train(config: TrainConfig, test: tuple[int, int] = FINAL, log=print) -> tuple[learn.Pooled, Report]:
-    """Score a model on seasons and stations it never saw, choose its stages, and fit it again on everything."""
+def train(config: TrainConfig, log=print) -> tuple[learn.Pooled, Report]:
+    """Choose the stages on the development seasons, score that choice on the final ones, and fit again on everything."""
     root = Path(config.store)
-    sums, stage, bands = None, {}, {}
+    sums = {}
     if config.validate:
-        _, sums = validate.experiment(root, config, test, log=log)
-        stage, bands = validate.choose(sums)
-    pooled = validate.fit_all(root, config, log=log)
-    return finish(pooled, sums, stage, bands, root, test)
+        for which, seasons in (("development", DEVELOPMENT), ("final", FINAL)):
+            sums[which] = pl.concat(validate.experiment(root, config, (y, y), log=log)[1] for y in seasons)
+    return finish(validate.fit_all(root, config, log=log), sums, root)
 
 
-def finish(pooled: learn.Pooled, sums: pl.DataFrame | None, stage: dict, bands: dict, root: Path,
-           test: tuple[int, int]) -> tuple[learn.Pooled, Report]:
-    """Attach the chosen stages and the scores to a fitted model."""
+def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], root: Path) -> tuple[learn.Pooled, Report]:
+    """Attach the stages and the scores to a fitted model. ``sums`` holds those of the development and final seasons."""
     pooled.bulletins = read_bulletins(root, pooled.table)
-    if sums is None:
+    if not sums:
         return pooled, Report(pl.DataFrame(), pl.DataFrame(), pl.DataFrame(), ["The model was not scored."])
-    pooled.stage, pooled.nbm_bands = stage, bands
-    begin, end = datetime(test[0], 7, 1), EPOCH + timedelta(weeks=int(sums["week"].max()))
-    notes = [(f"Scored on forecasts from {begin:%B %Y} to {end:%B %Y}, by a model trained on the seasons before. 'unseen' "
-              "stations were left out of training in whole clusters.")]
+    pooled.stage, pooled.nbm_bands = stage, bands = validate.choose(sums["development"])
+    final = validate.with_model(sums["final"], stage, bands)
+    begin, end = datetime(FINAL[0], 7, 1), datetime(FINAL[-1] + 1, 6, 30)
+    notes = [(f"Scored on forecasts from {begin:%B %Y} to {end:%B %Y}, each by a model trained on the seasons before. "
+              f"Its stages were chosen on the seasons from {DEVELOPMENT[0]} to {DEVELOPMENT[-1] + 1}. 'unseen' stations "
+              "were left out of training in whole clusters.")]
     for variable, kept in stage.items():
         dropped = [s for s in ("stage_2", "stage_3", "stage_4") if s > kept]
         if dropped and variable != "wet":
@@ -102,4 +103,4 @@ def finish(pooled: learn.Pooled, sums: pl.DataFrame | None, stage: dict, bands: 
         if bands.get(variable):
             where = ", ".join(BAND_NAMES[b] for b in bands[variable])
             notes.append(f"{NAMES[variable]}: calibrated NBM did at least as well at {where}, so forecasts there use it.")
-    return pooled, Report(validate.summary(sums), validate.comparisons(sums, stage), pl.DataFrame(), notes)
+    return pooled, Report(validate.summary(final), validate.comparisons(final), pl.DataFrame(), notes)

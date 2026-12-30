@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import numpy as np
 
-from . import cases, gefs, nbm, net, stations, store
+from . import cases, drift, gefs, nbm, net, stations, store
 from .grid import Sampler, decode
 
 NWS = "https://api.weather.gov"
@@ -44,9 +44,10 @@ def newest_run(issue: datetime, last_step: int = int(gefs.STEPS[-1])) -> datetim
     raise LookupError(f"NOAA holds no complete GEFS run from the 30 hours before {issue:%Y-%m-%d %H:%M} UTC")
 
 
-def steps_for(leads: np.ndarray, width: int) -> list[int]:
-    """The steps that windows at ``leads`` read, with the first three, which the latest reading is compared with."""
-    wanted = {3, 6, 9, 12}
+def steps_for(leads: np.ndarray, width: int, run: datetime) -> list[int]:
+    """The steps that windows at ``leads`` read, with the first three, which the latest reading is compared with, and
+    those that tell a revision of NBM."""
+    wanted = {3, 6, 9, 12, *(int(h) for h in drift.hours_read(run).ravel())}
     slow = np.array(gefs.SLOW)
     for lead in np.unique(leads):
         middle = min(max(lead + width / 2, gefs.STEPS[0] + 3), gefs.STEPS[-1] - 3)
@@ -125,13 +126,16 @@ def readings(table, which: np.ndarray, first: datetime, hours: int) -> np.ndarra
     return out
 
 
-def blend(run: datetime, table, steps: np.ndarray, first: int, last: int, width: int) -> np.ndarray:
-    """``cases.blend_windows`` at every station for the newest NBM run a caller has, or all missing without one."""
-    missing = np.full((last - first + 1, len(cases.BLEND), len(table)), np.nan, dtype=np.float32)
+def blend(run: datetime, table, steps: np.ndarray, first: int, last: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """``cases.blend_windows`` at every station for the newest NBM run a caller has, and that run's ``drift.contrast``.
+    Both are missing without a run."""
     try:
         used, hours, values = nbm.newest(store.nbm_run(run), table["icao"].to_list())
     except net.NotFound:
-        return missing
-    shift = int((used - run) / timedelta(hours=1))
+        return (np.full((last - first + 1, len(cases.BLEND), len(table)), np.nan, dtype=np.float32),
+                np.full((drift.SPANS, len(drift.CHANNELS)), np.nan))
+    hours, values = hours + int((used - run) / timedelta(hours=1)), values.astype(np.float32)
     forecast = cases.forecast_windows(steps, first, last, width)
-    return cases.blend_windows(hours + shift, values.astype(np.float32), steps, forecast, first, last, width)
+    keep = cases.usable(table)
+    return (cases.blend_windows(hours, values, steps, forecast, first, last, width),
+            drift.contrast(run, hours, values[:, :, keep], steps[:, :, keep]))

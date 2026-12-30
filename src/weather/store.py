@@ -9,6 +9,7 @@ Layout, under one root:
 * ``mesonet/2024/2024010112.parquet``: the readings of one hour from MADIS, a row for each station.
 * ``places.parquet``: the stations of MADIS that are learned from, with the same columns as ``stations.parquet``.
 * ``places/2024/2024010100.npz``: the first three days of a GEFS run at each of them.
+* ``airquality/2024.parquet``, ``cities.parquet``, and ``cities/...``: the same for the air monitors of EPA.
 * ``atlas/2024_1.npz``: sums over some of a season's hours for the atlas of ``urma``, and ``atlas.npz``, the atlas.
 
 The station axis has the same order in every ``.npz`` file.
@@ -25,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import gefs, mesonet, nbm, net, stations, terrain, urma
+from . import airquality, gefs, mesonet, nbm, net, stations, terrain, urma
 from .grid import Sampler
 
 #: Hours from a run's start until its last step is published. The step for day 16 reached AWS between 6 h 28 min and
@@ -108,7 +109,9 @@ def choose_stations(root: str | Path, least: int = 150_000) -> pl.DataFrame:
     return table
 
 
-#: The last lead read at the places of ``places.parquet``. How a place differs from its surroundings shows best while the
+#: The sets of places away from airports. Each has a table, forecasts, and cases under its name.
+PLACE_SETS = ("places", "cities")
+#: The last lead read at them. How a place differs from its surroundings shows best while the
 #: forecast itself is good.
 PLACE_LEAD = 72
 
@@ -149,14 +152,34 @@ def pick_places(root: str | Path, least: int = 300, apart: float = 0.15) -> pl.D
     return pl.concat([held.filter("sited"), rest]).sort("network", "id").drop("moved")
 
 
-def write_places(root: str | Path, picked: pl.DataFrame, ground: np.ndarray, off: float = 40.0) -> pl.DataFrame:
-    """Keep the places whose stated elevation agrees with the ground at their coordinates."""
+def pick_cities(root: str | Path, least: int = 300) -> pl.DataFrame:
+    """The air monitors to learn from, by the rules of ``pick_places``."""
+    held = pl.concat([pl.read_parquet(p) for p in sorted((Path(root) / "airquality").glob("*.parquet"))])
+    # A site that changed the way it averages wind keeps the way it used longest.
+    held = held.with_columns(network=pl.col("network").mode().first().over("id"))
+    held = held.group_by("network", "id").agg(
+        pl.col("latitude", "longitude").median(), t=pl.col("t").count(), wind=pl.col("wind").count(),
+        moved=pl.max_horizontal(pl.col("latitude").max() - pl.col("latitude").min(),
+                                pl.col("longitude").max() - pl.col("longitude").min()))
+    held = held.filter(pl.max_horizontal("t", "wind") >= least, pl.col("moved") < 0.01)
+    known = pl.read_parquet(Path(root) / "stations.parquet")
+    a, b = known["latitude"].to_numpy(), known["longitude"].to_numpy()
+    near = np.array([np.hypot((a - p) * 111.2, (b - q) * 111.2 * np.cos(np.radians(p))).min()
+                     for p, q in zip(held["latitude"].to_numpy(), held["longitude"].to_numpy())])
+    return held.filter(pl.Series(near > 1.0)).with_columns(
+        sited=pl.lit(True), elevation=pl.lit(None, pl.Float64)).sort("network", "id").drop("moved")
+
+
+def write_places(root: str | Path, picked: pl.DataFrame, ground: np.ndarray, which: str = "places", off: float = 40.0,
+                 ) -> pl.DataFrame:
+    """Keep the places whose stated elevation, if they state one, agrees with the ground at their coordinates."""
     table = picked.with_columns(**{f"ground_{f}": pl.Series(ground[:, i]) for i, f in enumerate(terrain.FIELDS)},
                                 name=pl.col("id"), icao=pl.lit(""))
+    table = table.with_columns(pl.col("elevation").fill_null(pl.col("ground_height")))
     table = table.filter((pl.col("elevation") - pl.col("ground_height")).abs() <= off)
     sampler = Sampler(table["latitude"].to_numpy(), table["longitude"].to_numpy())
     table = table.with_columns(model_height=pl.Series(gefs.terrain(sampler).astype(float)))
-    table.write_parquet(Path(root) / "places.parquet")
+    table.write_parquet(Path(root) / f"{which}.parquet")
     return table
 
 
@@ -164,7 +187,7 @@ def write_forecast(root: str | Path, kind: str, init: datetime) -> str:
     path = path_of(root, kind, init)
     if path.exists():
         return "kept"
-    table = pl.read_parquet(Path(root) / ("places.parquet" if kind == "places" else "stations.parquet"))
+    table = pl.read_parquet(Path(root) / f"{kind if kind in PLACE_SETS else 'stations'}.parquet")
     sampler = Sampler(table["latitude"].to_numpy(), table["longitude"].to_numpy())
     if kind == "nbm":
         run, hours, values = nbm.newest(nbm_run(init), table["icao"].to_list())
@@ -175,7 +198,7 @@ def write_forecast(root: str | Path, kind: str, init: datetime) -> str:
         return "written"
     if kind == "reforecast":
         values = gefs.reforecast(init, sampler, table["model_height"].to_numpy().astype(np.float32))
-    elif kind == "places":
+    elif kind in PLACE_SETS:
         values = gefs.operational(init, sampler, [int(k) for k in gefs.STEPS if k <= PLACE_LEAD + 24])
     else:
         values = gefs.operational(init, sampler)
@@ -201,6 +224,15 @@ def write_mesonet(root: str | Path, hour: datetime) -> str:
     scratch = path.with_suffix(f".{os.getpid()}.part")
     frame.write_parquet(scratch, compression="zstd")
     scratch.replace(path)
+    return "written"
+
+
+def write_airquality(root: str | Path, year: int) -> str:
+    path = Path(root) / "airquality" / f"{year}.parquet"
+    if path.exists():
+        return "kept"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    airquality.read(year, [h for h in local_hours() if h.year == year]).write_parquet(path, compression="zstd")
     return "written"
 
 

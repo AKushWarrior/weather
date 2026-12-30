@@ -3,7 +3,7 @@
 Each stage starts from the one before it:
 
 1. ``parent``: a base of the station's own climate, plus GEFS and NBM weighted by lead time.
-2. ``place``: each station's persistent error, its latest reading, and its recent errors, carried to points between.
+2. ``place``: each station's persistent error and its latest reading, carried to points between.
 3. ``trees``: what is left after that, by the state of the air and the ground.
 4. ``shape``: the distribution of what is left after everything.
 
@@ -25,6 +25,7 @@ from . import cases, climate, dist, parent, terrain
 from .cases import BANDS
 from .climate import Climate
 from .config import TrainConfig
+from .drift import Drift
 from .parent import Parent, Terms
 from .place import Kriging, Sites, settle
 from .sun import cos_zenith, day_of_year
@@ -264,7 +265,7 @@ class State:
 
 @dataclass
 class Messenger:
-    """The kernels that carry the latest and the recent errors between points, one for each of ``cases.STATE``."""
+    """The kernels that carry the latest errors between points, one for each of ``cases.STATE``."""
 
     kriging: dict[str, Kriging]
     stations: np.ndarray
@@ -374,6 +375,56 @@ def _upwind(land: np.ndarray, who: np.ndarray, u: np.ndarray, v: np.ndarray, pre
     return (1 - share) * land[who, first + low % n] + share * land[who, first + (low + 1) % n]
 
 
+#: The lowest and highest probability a shape gives. For wind the lowest stands for a calm reading, of exactly zero.
+_FLOOR = 1e-6
+
+
+def _form(variable: str, where: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """What the shape of a forecast goes by: how far its middle stands from calm, or for temperature how wide it is."""
+    return np.minimum(where / scale, 8.0) if variable == "wind" else np.log(scale)
+
+
+@dataclass(frozen=True)
+class Shape:
+    """Stage 4: the share of a forecast distribution that lies below the outcome, at each of ``dist.LEVELS``. Where the
+    forecast is right, the share equals the level.
+
+    It is worked out for each mode and lead band, for forecasts of each form, and read between forms. A forecast near
+    calm and one far from it miss in different ways. One table for both would give a windy forecast the calm one's share
+    of zeros.
+    """
+
+    middle: np.ndarray  # (modes, bands, forms): the form each table was made at
+    table: np.ndarray  # (modes, bands, forms, LEVELS)
+
+    @classmethod
+    def fit(cls, variable: str, y: np.ndarray, where: np.ndarray, scale: np.ndarray, lead: np.ndarray, mode: np.ndarray,
+            forms: int = 8, least: int = 1000) -> Shape:
+        share, form, b = dist.CDF[variable](y, where, scale), _form(variable, where, scale), band(lead)
+        middle = np.tile(np.arange(forms, dtype=float), (2, len(BANDS), 1))
+        table = np.tile(dist.LEVELS, (2, len(BANDS), forms, 1))
+        for m in (OWN, AWAY):
+            for i in range(len(BANDS)):
+                rows = np.flatnonzero((mode == m) & (b == i))
+                if len(rows) < forms * least:
+                    continue
+                for j, part in enumerate(np.array_split(rows[np.argsort(form[rows], kind="stable")], forms)):
+                    middle[m, i, j], table[m, i, j] = np.median(form[part]), np.quantile(share[part], dist.LEVELS)
+        return cls(middle, np.clip(table, _FLOOR, 1 - _FLOOR))
+
+    def levels(self, variable: str, where: np.ndarray, scale: np.ndarray, lead: np.ndarray, mode: np.ndarray) -> np.ndarray:
+        """``(cases, LEVELS)`` probabilities at which to read each forecast's distribution."""
+        form, group = _form(variable, where, scale), mode * len(BANDS) + band(lead)
+        out = np.empty((len(form), len(dist.LEVELS)))
+        for g in np.unique(group):
+            rows, (m, i) = np.flatnonzero(group == g), divmod(int(g), len(BANDS))
+            at = np.interp(form[rows], self.middle[m, i], np.arange(self.middle.shape[2]))
+            low = np.minimum(at.astype(int), self.middle.shape[2] - 2)
+            share = (at - low)[:, None]
+            out[rows] = (1 - share) * self.table[m, i, low] + share * self.table[m, i, low + 1]
+        return out
+
+
 @dataclass
 class Fitted:
     """Every fitted piece for one variable."""
@@ -389,8 +440,7 @@ class Fitted:
     scale_trees: lgb.Booster | None = None
     #: The share of the trees' correction to the location that is kept in each lead band.
     kept: np.ndarray = field(default_factory=lambda: np.ones(len(BANDS)))
-    #: ``(bands, LEVELS)``: the probability, under the stage's own distribution, at which each level is reached.
-    shape: dict[str, np.ndarray] = field(default_factory=dict)
+    shape: Shape | None = None
 
 
 def subset(n: int, most: int, rng: np.random.Generator) -> np.ndarray:
@@ -402,6 +452,16 @@ def target(batch: Batch, variable: str) -> np.ndarray:
         rain = batch.frame["y_rain"]
         return np.where(np.isfinite(rain), (rain >= cases.WET - 0.01).astype(np.float32), np.nan)
     return batch.frame[f"y_{variable}"]
+
+
+def as_range(variable: str, y: np.ndarray, seed: int = 0) -> np.ndarray:
+    """The readings with each calm one drawn from the speeds it stands for. An airport reports any wind below 3 knots as
+    zero, and a twelfth of all wind readings are zeros. Left as they are, they would teach a forecast to put a lump of
+    probability on exactly zero, which is a habit of the instrument, and would leave no way to tell whether an interval
+    covers them. The score is worked out from the readings as they are."""
+    if variable != "wind":
+        return y
+    return np.where(y == 0, np.random.default_rng(seed).uniform(0, cases.CALM, len(y)), y)
 
 
 def _evenly(lead: np.ndarray) -> np.ndarray:
@@ -420,8 +480,7 @@ def stage_two(fitted: Fitted, batch: Batch, network: Network, which: str) -> tup
     offset = ((basis * held.values[batch.mode, batch.point]).sum(1) * trust).astype(np.float32)
     sd = np.sqrt(held.left[batch.mode, batch.point]).astype(np.float32)
     known = network.state.at(batch)
-    names = {"t": ("gap_t", "recent_t_5", "recent_t_20"), "wind": ("gap_wind", "recent_wind_5", "recent_wind_20"),
-             "wet": ()}[variable]
+    names = {"t": ("gap_t",), "wind": ("gap_wind",), "wet": ()}[variable]
     smooth = first.smooth | {"offset": offset} | {n: known[n] for n in names}
     scale = first.scale if variable == "wet" else first.scale | {"offset_sd": np.log(sd + 0.1)}
     return Terms(first.lead, first.base, smooth, scale, first.fixed), offset, sd
@@ -628,9 +687,7 @@ def fit_trees(fitted: Fitted, batch: Batch, late: np.ndarray, network: Network, 
     log(f"{variable}: {count} scale trees")
     wide = scale[held] * np.exp(np.clip(trial.predict(x[held], num_iteration=count), -3, 3))
     fitted.scale_trees = grow(np.arange(len(rows)), _widen(variable, y, where, scale, size), count, None, zero, zero)
-    fitted.shape["trees"] = shape(variable, y[held], where[held], wide, batch.frame["lead"][held])
-    fitted.shape["place"] = shape(variable, y[held], second["location"][held], second["scale"][held],
-                                  batch.frame["lead"][held])
+    fitted.shape = Shape.fit(variable, as_range(variable, y[held], config.seed), where[held], wide, batch.frame["lead"][held], batch.mode[held])
 
 
 def keep(variable: str, y: np.ndarray, where: np.ndarray, scale: np.ndarray, moved: np.ndarray, lead: np.ndarray,
@@ -657,21 +714,10 @@ def keep(variable: str, y: np.ndarray, where: np.ndarray, scale: np.ndarray, mov
     return out
 
 
-def shape(variable: str, y: np.ndarray, where: np.ndarray, scale: np.ndarray, lead: np.ndarray) -> np.ndarray:
-    """Stage 4: in each lead band, the share of the forecast distribution that lies below the outcome, at each of
-    ``dist.LEVELS``. Where the forecast is right, the share equals the level."""
-    share = dist.CDF[variable](y, where, scale)
-    b = band(lead)
-    out = np.tile(dist.LEVELS, (len(BANDS), 1))
-    for k in range(len(BANDS)):
-        if (b == k).sum() > 5000:
-            out[k] = np.quantile(share[b == k], dist.LEVELS)
-    return np.clip(out, 1e-6, 1 - 1e-6)
-
-
-def quantiles(variable: str, where: np.ndarray, scale: np.ndarray, lead: np.ndarray, table: np.ndarray) -> np.ndarray:
-    """``(cases, LEVELS)``: the forecast distribution with the shape of stage 4."""
-    return dist.QUANTILE[variable](table[band(lead)], where[:, None], scale[:, None])
+def quantiles(variable: str, where: np.ndarray, scale: np.ndarray, levels: np.ndarray) -> np.ndarray:
+    """``(cases, LEVELS)``: the forecast distribution with the shape of stage 4, from ``Shape.levels``."""
+    q = dist.QUANTILE[variable](levels, where[:, None], scale[:, None])
+    return np.where(levels <= 2 * _FLOOR, 0.0, q) if variable == "wind" else q
 
 
 def grown(fitted: Fitted, batch: Batch, network: Network) -> dict[str, np.ndarray]:
@@ -704,6 +750,8 @@ class Pooled:
     fitted: dict[str, Fitted]
     version: str
     bulletins: cases.Bulletins | None = None
+    #: What tells a revision of NBM from the weather.
+    drift: Drift | None = None
     #: The last stage that earned its place, by variable: ``stage_1`` to ``stage_4``.
     stage: dict[str, str] = field(default_factory=dict)
     #: What sets a place apart from the airports around it (``local.Local``), by variable.
@@ -765,7 +813,7 @@ def answer(pooled: Pooled, variable: str, batch: Batch, network: Network) -> tup
         else:
             where, scale = made["location"].astype(float), made["scale"].astype(float)
         if stage == "stage_4" and variable != "wet":
-            levels = fitted.shape["trees"][b]
+            levels = fitted.shape.levels(variable, where, scale, batch.frame["lead"], batch.mode)
     rows = np.flatnonzero(np.isin(b, pooled.nbm_bands.get(variable, ())) & reach)
     if len(rows):
         read = terms(batch[rows], network.normals, network.ground, variable, "nbm")
