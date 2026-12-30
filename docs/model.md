@@ -96,9 +96,13 @@ There are 13 such versions, and this table says what taught the one that serves 
 The first two rows are exceptions. NOAA's reforecast starts in 2000, so nothing comes before it to learn from, and
 `weights_saw_later` is true for those forecasts. The scores of these versions are in the [results](results.md).
 
-Two things about the past differ from a forecast today. Before September 2020 the runs come from a reforecast with five
-members, which NOAA made afterward with the model of 2020. And NBM enters only from July 2021, because its archive is
-short.
+Three things about the past differ from a forecast today. Before September 2020 the runs come from a reforecast with five
+members, which NOAA made afterward with the model of 2020. NBM enters only from July 2021, because its archive is short.
+And the versions that serve issue times since July 2021 are the ones that were scored, so none of them learned from the
+fifth of the airports that the scores leave out. The model for current forecasts learned from every airport. Near an airport
+that was left out, a historical forecast is therefore less accurate than a current one, and its average can sit higher or
+lower. In the final test years, the wind's score is 2.04 mph at airports left out and 1.79 mph at the others. The
+temperature's scores are 2.77 and 2.66 °F.
 
 ## The local layer
 
