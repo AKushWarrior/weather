@@ -36,6 +36,29 @@ that NBM reaches, for all three variables. A station's own NBM bulletin is a har
 unseen stations in the first three days, by 0.14 to 0.18 °F and 0.13 to 0.15 mph, because NBM has that station's
 history and the model does not.
 
+## Local layer
+
+Kept for temperature and wind. The rule is that it must beat the airport model at unseen stations away from airports,
+even after both are told the average difference of each station's network. Over the three development seasons it does,
+by 0.103 °F [0.095, 0.110] and 0.070 mph [0.067, 0.073].
+
+A caller gets the layer without any network's average. The table compares that forecast with the airport model's at
+unseen stations, up to three days ahead.
+
+| Stations | Temperature, °F | Wind speed, mph |
+|---|---|---|
+| Mounted to a standard | -0.133 [-0.150, -0.116] | -0.282 [-0.294, -0.269] |
+| City air monitors | -0.075 [-0.084, -0.066] | -0.250 [-0.266, -0.235] |
+| Other networks | -0.113 [-0.121, -0.106] | not used for wind |
+| Airports | -0.023 [-0.026, -0.020] | -0.005 [-0.008, -0.001] |
+
+Its intervals run wide in places. At airports and city monitors, the central 80 percent interval holds 84 to 85 percent
+of temperatures.
+
+Refitting the layer around a caller's points changed nothing on six unlike sets in the 2021 and 2022 seasons:
+mountain, coast, city, plains, one county, and the whole country. I kept the step, because it cannot change a forecast
+unless it gains by 1.64 standard errors at places left out, and because it is how a caller's features enter.
+
 ## Other settings
 
 - NBM's wind is corrected for revisions by its contrast with the Global Ensemble Forecast System (GEFS) in the same

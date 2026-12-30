@@ -65,8 +65,11 @@ The layer trains on the first three days of each forecast and is applied at ever
 - The features you give can carry effects of their own.
 
 Each change is judged on small blocks of training places that were left out. It is kept only when its gain is more than
-1.64 standard errors. Often nothing passes, and your points then get the national layer, which already knows their
-ground. The `tuning` table in the report has both errors.
+1.64 standard errors.
+
+Expect the national layer to stand. I tried six unlike sets of points in two seasons, and no set's ground differed
+enough to change it. What makes a forecast local is the layer reading your points' own ground and the stations around
+them. The `tuning` table in the report has the error before and after for your set.
 
 ## What features can teach it
 
@@ -85,4 +88,4 @@ at places left out. Features that do not help get zero weight, and the report sa
 Expect little from a feature that has no readings behind it, because the layer already knows the ground. As a test, I
 hid height from the national layer and gave it back as a feature. It was found on mountain and coastal sets, and it cut
 the layer's temperature error at coastal places it had not seen from 1.81 to 1.80 °F. A feature of pure noise got zero
-weight every time.
+weight in all six trials.
