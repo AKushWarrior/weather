@@ -155,6 +155,7 @@ With `gusts=True`, the table also has `open_wind_gust`. A station reports a gust
 enough, and most hours have none. The column therefore holds the gust an airport there would report, or the mean wind in
 an hour when it would report none. ERA5 has a gust for every hour, and it is far too high for a quantity defined that
 way. The same two corrections bring it down. In the strongest hours the result still falls short of the reported gust,
-because an estimate made from stations around a point is smoother than a reading at it.
+because an estimate made from stations around a point is smoother than a reading at it. ERA5's archive adds a month's
+gust after its wind, and the gust comes from GEFS until then.
 
 A location within 1 km of a station returns that station's own readings wherever it has them.

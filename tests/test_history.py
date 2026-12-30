@@ -177,7 +177,7 @@ def test_each_year_comes_from_its_own_analysis(monkeypatch, year, sources):
     monkeypatch.setattr(history.aorc, "analysis", lambda y, hours, sites, names, wanted=None: np.stack(
         [np.full((len(hours), len(sites)), {"t": 20.0, "u": 0.0, "v": 4.0, "rain": 25.4}[k]) for k in names], axis=1))
     seen = past.readings(np.full((2, 2), 99.0), *np.full((3, 2, 2), np.nan))
-    monkeypatch.setattr(history, "_readings", lambda table, near, hours: seen)
+    monkeypatch.setattr(history, "_readings", lambda table, near, hours: {v: x[..., hours - start, :] for v, x in seen.items()})
     n = 3
     ground = pl.DataFrame({"latitude": [40.0, 41, 42], "longitude": [-100.0, -99, -98], "elevation": [1.0] * 3,
                            "relative_elevation": [0.0] * 3, "slope": [0.0] * 3, "coastal": [0.0] * 3, "roughness": [0.1] * 3})
@@ -200,6 +200,14 @@ def test_each_year_comes_from_its_own_analysis(monkeypatch, year, sources):
     np.testing.assert_allclose(out["vector"][1], -wind, rtol=1e-4)
     np.testing.assert_allclose(out["rain"], 1.0, rtol=1e-4)
     assert (out["t_from"][0], out["wind_from"][0], out["open_from"][0]) == (*sources, "ERA5")
+    # The first hour's gust is not out, so that of GEFS stands in for it.
+    monkeypatch.setattr(era5, "gusts", lambda hours, latitude, longitude: np.where(
+        hours[:, None] == start, np.nan, np.full((len(hours), len(latitude)), 7.0)))
+    monkeypatch.setattr(history.live, "newest_run", lambda issue, last_step: None)
+    monkeypatch.setattr(history.gefs, "first_hours", lambda hours, latitude, longitude, newest: np.full((len(hours), 4, len(latitude)), 6.0))
+    out = history.reconstruct({**given[0], "GEFS": Made}, *given[1:], gusts=True)
+    np.testing.assert_allclose(out["open_gust"], np.array([[6] * 3, [7] * 3]) * mph, rtol=1e-4)
+    np.testing.assert_allclose(out["open"], 2 * mph, rtol=1e-4)
 
 
 def test_plain_turns_an_analysis_into_the_units_of_the_readings():

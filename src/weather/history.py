@@ -106,10 +106,11 @@ def reconstruct(learned: dict[str, Past], table: pl.DataFrame, sites: Sites, tra
     return out
 
 
-def _one(learned: dict[str, Past], coarse: str, year: int, table: pl.DataFrame, sites: Sites, trait: np.ndarray, index: np.ndarray,
-         nudge: dict[str, np.ndarray], hours: np.ndarray, wanted: np.ndarray, gusts: bool) -> dict:
-    """``reconstruct`` within one year and one coarse analysis."""
-    made, everyone = learned[coarse], Sites.of(table)
+def _open(made: Past, coarse: str, table: pl.DataFrame, sites: Sites, index: np.ndarray, hours: np.ndarray, wanted: np.ndarray,
+          gusts: bool) -> tuple[np.ndarray, dict, dict, dict]:
+    """The airports read and their readings, as ``_neighbors`` gives them, what the coarse analysis says at the points and then
+    at those airports, and what an airport at each point would have read."""
+    everyone = Sites.of(table)
     near, seen = _neighbors(made.airports, table, sites, index, hours, wanted, [v for v in past.VARIABLES if gusts or v != "gust"])
     latitude, longitude = (np.concatenate([getattr(sites, f), getattr(everyone, f)[near]]) for f in ("latitude", "longitude"))
     if coarse == "ERA5":
@@ -120,12 +121,23 @@ def _one(learned: dict[str, Past], coarse: str, year: int, table: pl.DataFrame, 
         held = gefs.first_hours(hours, latitude, longitude, newest=live.newest_run(live.now(), 9))[:, : 4 if gusts else 3]
     guess, n = past.plain(held), len(sites)
     speed = guess["wind"]
-    # What an airport at each point would have read.
     said = {v: made.airports.at(v, sites, guess[v][..., :n], speed[:, :n], hours, near, guess[v][..., n:], speed[:, n:], seen[v], index)
             for v in guess}
+    return near, seen, guess, said
+
+
+def _one(learned: dict[str, Past], coarse: str, year: int, table: pl.DataFrame, sites: Sites, trait: np.ndarray, index: np.ndarray,
+         nudge: dict[str, np.ndarray], hours: np.ndarray, wanted: np.ndarray, gusts: bool) -> dict:
+    """``reconstruct`` within one year and one coarse analysis."""
+    near, seen, guess, said = _open(learned[coarse], coarse, table, sites, index, hours, wanted, gusts)
+    n = len(sites)
     fine = year in aorc.years()
     out = {"open": said["wind"], "open_vector": said["vector"], "open_from": coarse}
     if gusts:
+        lost = ~np.isfinite(guess["gust"]).any(1)
+        if coarse == "ERA5" and lost.any():
+            # The archive adds a month's gust after its wind. GEFS stands in until then.
+            said["gust"][lost] = _open(learned["GEFS"], "GEFS", table, sites, index, hours[lost], wanted[lost], True)[3]["gust"]
         # Each is corrected by itself, and a gust is no weaker than the wind.
         out["open_gust"] = np.maximum(said["gust"], said["wind"])
     if fine:
