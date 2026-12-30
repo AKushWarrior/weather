@@ -20,7 +20,7 @@ from . import files, learn, net, urma, validate
 from .cases import BAND_NAMES, read_bulletins
 from .config import TrainConfig
 from .place import Sites
-from .report import NAMES, Report
+from .report import KINDS, NAMES, Report
 
 #: The release that holds the fit with the default settings, and the thinned training store.
 RELEASE = "https://github.com/AKushWarrior/weather/releases/download/store-1"
@@ -103,21 +103,25 @@ def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], away: dict[str, 
     pooled.stage, pooled.nbm_bands = stage, bands = validate.choose(sums["development"])
     final = validate.with_model(sums["final"], stage, bands)
     begin, end = datetime(FINAL[0], 7, 1), datetime(FINAL[-1] + 1, 6, 30)
+    said = {v: name.replace("_", " ") for v, name in NAMES.items()}
     notes = [(f"Scored on forecasts from {begin:%B %Y} to {end:%B %Y}, each by a model trained on the seasons before. "
               f"Its stages were chosen on the seasons from {DEVELOPMENT[0]} to {DEVELOPMENT[-1] + 1}. 'unseen' stations "
               "were left out of training in whole clusters.")]
     for variable, kept in stage.items():
         dropped = [s for s in ("stage_2", "stage_3", "stage_4") if s > kept]
         if dropped and variable != "wet":
-            notes.append(f"{NAMES[variable]}: {', '.join(dropped)} did not improve the score and is not used.")
+            notes.append(f"{said[variable]}: {', '.join(dropped)} did not improve the score and is not used.")
         if bands.get(variable):
             where = ", ".join(BAND_NAMES[b] for b in bands[variable])
-            notes.append(f"{NAMES[variable]}: calibrated NBM did at least as well at {where}, so forecasts there use it.")
+            notes.append(f"{said[variable]}: calibrated NBM did at least as well at {where}, so forecasts there use it.")
     places = pl.DataFrame()
     if away:
         kept = validate.choose_local(away["development"])
         places = validate.places(away["final"])
-        notes += [f"{NAMES[v]}: the local layer did not improve the score away from airports and is not used."
+        notes += [f"{said[v]}: the local layer did not improve the score away from airports and is not used."
                   for v in pooled.local if v not in kept]
         pooled.local = {v: layer for v, layer in pooled.local.items() if v in kept}
-    return pooled, Report(validate.summary(final), validate.comparisons(final), notes=notes, places=places)
+    named = lambda table: table.with_columns(pl.col("variable").replace(NAMES)) if table.height else table
+    if places.height:
+        places = places.with_columns(pl.col("kind").replace(KINDS))
+    return pooled, Report(named(validate.summary(final)), named(validate.comparisons(final)), notes=notes, places=named(places))
