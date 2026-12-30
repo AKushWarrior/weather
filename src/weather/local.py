@@ -11,9 +11,13 @@ these differences away). A regression on the traits of the ground predicts those
 the regression leaves. Both are fitted together, by maximum likelihood.
 
 A place's record holds its instrument as well as the place. Networks differ in the height of the mast, the averaging
-time, and the threshold below which a cup stops turning, so every network has a habit of its own in the fit, measured
-from airports, whose instruments are the reference. A habit is known because its network stands on many kinds of ground
-and other networks stand on the same kinds. What is asked for is the place, so the habits are left out of the answer.
+time, and the threshold below which a cup stops turning, so every network has a habit of its own in the fit. A habit is
+known because its network stands on many kinds of ground and other networks stand on the same kinds. What is asked for
+is the place, so the habits are left out of the answer.
+
+One thing is shared by all of them: they do not stand on an airfield, which is the most open ground for miles. What the
+networks have in common against the airports is therefore taken as the place's, and only where a network departs from the
+others is it taken as habit.
 """
 
 from __future__ import annotations
@@ -24,10 +28,10 @@ from dataclasses import dataclass
 import numpy as np
 import polars as pl
 from scipy.linalg import cho_factor, cho_solve
-from scipy.optimize import minimize, minimize_scalar
+from scipy.optimize import minimize
 
 from . import airquality, dist, mesonet, terrain
-from .learn import Batch, _offset_basis
+from .learn import Batch, _offset_basis, subset
 from .place import Sites
 
 VARIABLES = ("t", "wind")
@@ -153,8 +157,8 @@ class Shares:
 
 
 def _ridge(columns: int, habits: int, slope: float, habit: float) -> np.ndarray:
-    """The first column is the intercept, which is left free."""
-    return np.concatenate([[1e-6], np.full(columns - 1, 1 / slope), np.full(habits, 1 / habit)])
+    """The first two columns are the intercept, which is left free, and what every place off an airfield shares."""
+    return np.concatenate([[1e-6, 1.0], np.full(columns - 2, 1 / slope), np.full(habits, 1 / habit)])
 
 
 @dataclass(frozen=True)
@@ -168,16 +172,16 @@ class Surface:
     sites: Sites
     center: np.ndarray
     spread: np.ndarray
-    slope: np.ndarray  # (1 + traits, coefficients): the intercept first
+    slope: np.ndarray  # (2 + traits, coefficients): the intercept, then the step off an airfield, then the traits
     pull: np.ndarray  # (places, coefficients)
     shares: tuple[Shares, ...]
     #: What the instruments of each network add to a place's coefficients: ``(networks, coefficients)``.
     networks: tuple[str, ...]
     habit: np.ndarray
 
-    def at(self, to: Sites, trait: np.ndarray) -> np.ndarray:
-        """``(points, coefficients)``."""
-        out = columns(trait, self.center, self.spread) @ self.slope
+    def at(self, to: Sites, trait: np.ndarray, airfield: np.ndarray | bool = False) -> np.ndarray:
+        """``(points, coefficients)``. ``airfield`` marks points that stand on one."""
+        out = columns(trait, self.center, self.spread, airfield) @ self.slope
         for at in range(0, len(to), 1000):
             cut = slice(at, at + 1000)
             away, climb = to[cut].distance(self.sites), np.abs(to.height[cut][:, None] - self.sites.height[None])
@@ -198,7 +202,7 @@ class Surface:
         of the places unless they are given."""
         kind = kind_of(network)
         center, spread = trait.mean(0), np.maximum(trait.std(0), 1e-6)
-        x = columns(trait, center, spread)
+        x = columns(trait, center, spread, network == AT_AIRPORTS)
         names = tuple(sorted(set(network.tolist()) - {AT_AIRPORTS}))
         habits = (network[:, None] == np.array(names, dtype=object)[None]).astype(float) if names else np.zeros((len(x), 0))
         if shares is None:
@@ -212,8 +216,9 @@ class Surface:
         return cls(sites, center, spread, beta[: x.shape[1]], pull, shares, names, beta[x.shape[1] :])
 
 
-def columns(trait: np.ndarray, center: np.ndarray, spread: np.ndarray) -> np.ndarray:
-    return np.concatenate([np.ones((len(trait), 1)), np.clip((trait - center) / spread, -4, 4)], axis=1)
+def columns(trait: np.ndarray, center: np.ndarray, spread: np.ndarray, airfield: np.ndarray | bool = False) -> np.ndarray:
+    off = np.broadcast_to(1.0 - np.asarray(airfield, float), len(trait))[:, None]
+    return np.concatenate([np.ones((len(trait), 1)), off, np.clip((trait - center) / spread, -4, 4)], axis=1)
 
 
 def _some_of_each(network: np.ndarray, most: int, seed: int) -> np.ndarray:
@@ -234,6 +239,8 @@ class Local:
     surface: Surface
     #: The deviation of what is left unknown about a place, in °F, or as a share of the wind.
     unknown: float
+    #: How much wider a forecast is than at an airport. The hours at a sheltered or broken site stray further.
+    wider: float = 1.0
 
     def move(self, batch: Batch, longitude: np.ndarray, coefficients: np.ndarray, where: np.ndarray, scale: np.ndarray,
              ) -> tuple[np.ndarray, np.ndarray]:
@@ -244,7 +251,7 @@ class Local:
             cut = slice(at, at + 1_000_000)
             by[cut] = difference(batch[cut], longitude, coefficients)
         apart = coefficients.any(1)[batch.point]
-        return shifted(self.variable, where, scale, by, np.where(apart, self.unknown, 0.0))
+        return shifted(self.variable, where, scale * np.where(apart, self.wider, 1.0), by, np.where(apart, self.unknown, 0.0))
 
 
 def difference(batch: Batch, longitude: np.ndarray, coefficients: np.ndarray) -> np.ndarray:
@@ -310,17 +317,20 @@ def fit(variable: str, lessons: Lessons, batch: Batch, y: np.ndarray, where: np.
     for f in range(4):
         out = kept[part == f]
         without = lessons.surface(np.flatnonzero(part != f), sites, trait, network, made.shares)
-        guess[out] = without.at(sites[out], trait[out]) + without.habits(network[out])
+        guess[out] = without.at(sites[out], trait[out], network[out] == AT_AIRPORTS) + without.habits(network[out])
     kind = kind_of(network)
-    judged = np.isin(batch.point, kept[np.isin(kind[kept], (SITED, MONITOR))]) & np.isfinite(y) & np.isfinite(where)
+    judged = np.flatnonzero(np.isin(batch.point, kept[np.isin(kind[kept], (SITED, MONITOR))]) & np.isfinite(y) & np.isfinite(where))
+    judged = judged[subset(len(judged), 400_000, np.random.default_rng(0))]
     b, y, where, scale = batch[judged], y[judged].astype(float), where[judged].astype(float), scale[judged].astype(float)
     by = difference(b, sites.longitude, guess)
+    size = 3.0 if variable == "t" else 0.3
 
-    def miss(unknown: float) -> float:
-        return float(dist.CRPS[variable](y, *shifted(variable, where, scale, by, unknown))[0].mean())
+    def miss(theta: np.ndarray) -> float:
+        return float(dist.CRPS[variable](y, *shifted(variable, where, scale * np.exp(theta[1]), by, size * np.exp(theta[0])))[0].mean())
 
-    top = 6.0 if variable == "t" else 0.8
-    best = minimize_scalar(miss, bounds=(0.0, top), method="bounded", options={"xatol": 0.02 * top})
-    log(f"{variable}: unknown {best.x:.2f}, score left out {best.fun:.3f} against "
+    best = minimize(miss, np.array([-1.0, 0.1]), method="Nelder-Mead", bounds=[(-5, 1.5), (-0.5, 1.5)],
+                    options={"xatol": 0.02, "fatol": 1e-4, "maxiter": 80})
+    unknown, wider = size * float(np.exp(best.x[0])), float(np.exp(best.x[1]))
+    log(f"{variable}: unknown {unknown:.2f}, wider by {wider:.2f}, score left out {best.fun:.3f} against "
         f"{float(dist.CRPS[variable](y, where, scale)[0].mean()):.3f}")
-    return Local(variable, made, float(best.x))
+    return Local(variable, made, unknown, wider)

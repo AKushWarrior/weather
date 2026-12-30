@@ -47,12 +47,15 @@ def test_a_trait_and_a_network_habit_are_told_apart():
     value = np.stack([trait @ slope + adds, -(trait @ slope) + adds], axis=1) + rng.normal(size=(n, 2)) * np.sqrt(0.05)
     made = local.Surface.fit(sites, trait, network, value, noise, most=300)
     to, there = _sites(rng, 200), rng.normal(size=(200, 5))
-    said = made.at(to, there)
-    # A place asked for has no sensor, so no network's habit is in the answer.
+    said = made.at(to, there, airfield=True)
     np.testing.assert_allclose(said[:, 0], there @ slope, atol=0.5)
     np.testing.assert_allclose(said[:, 1], -(there @ slope), atol=0.5)
-    names = np.array(["RAWS", "airport", "HADS", "one never seen"], dtype=object)
-    np.testing.assert_allclose(made.habits(names)[:, 0], [2.0, 0.0, 0.5, 0.0], atol=0.3)
+    # What the three networks share against the airports, half a unit, is the place's. The rest is habit.
+    step = (made.at(to, there) - said)[0, 0]
+    names = np.array(["RAWS", "AQS", "HADS", "airport", "one never seen"], dtype=object)
+    habits = made.habits(names)[:, 0]
+    np.testing.assert_allclose(step + habits[:3], [2.0, -1.0, 0.5], atol=0.3)
+    assert abs(step - 0.5) < 0.4 and habits[3:].tolist() == [0, 0]
 
 
 def test_a_well_measured_coefficient_is_not_smoothed_like_a_noisy_one():
@@ -63,7 +66,8 @@ def test_a_well_measured_coefficient_is_not_smoothed_like_a_noisy_one():
     noise = np.stack([np.full(n, 0.01), np.full(n, 4.0)], axis=1)
     value = np.stack([trait[:, 0] + (network == "AQS"), np.zeros(n)], axis=1) + rng.normal(size=(n, 2)) * np.sqrt(noise)
     made = local.Surface.fit(sites, trait, network, value, noise, most=200)
-    assert abs(made.habits(np.array(["AQS"], dtype=object))[0, 0] - 1) < 0.15
+    step = made.at(sites, trait)[0, 0] - made.at(sites, trait, airfield=True)[0, 0]
+    assert abs(step + made.habits(np.array(["AQS"], dtype=object))[0, 0] - 1) < 0.15
     assert np.abs(made.at(sites, trait)[:, 1]).max() < 1
 
 

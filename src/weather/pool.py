@@ -25,7 +25,7 @@ from .report import NAMES, Report
 #: The release that holds the fit with the default settings, and the thinned training store.
 RELEASE = "https://github.com/AKushWarrior/weather/releases/download/store-1"
 FITTED = "pooled-1.npz"
-#: ``urma.relief`` in half precision.
+#: ``urma.relief`` as ``urma.pack`` leaves it.
 RELIEF = "atlas-1.npz"
 #: Seasons on which stages are chosen, and the two that were read once, after every choice was made. Each is forecast by
 #: a model trained on the seasons before it. A season runs from July of its year through June of the next.
@@ -72,24 +72,34 @@ def atlas(config: TrainConfig, sites: Sites) -> np.ndarray:
         scratch.write_bytes(body)
         scratch.replace(path)
     with np.load(path) as held:
-        return urma.GRID.at(held["relief"].astype(np.float32), sites.latitude, sites.longitude).T
+        return urma.GRID.at(urma.unpack(held["relief"]), sites.latitude, sites.longitude).T
 
 
 def train(config: TrainConfig, log=print) -> tuple[learn.Pooled, Report]:
     """Choose the stages on the development seasons, score that choice on the final ones, and fit again on everything."""
     root = Path(config.store)
-    sums = {}
+    sums, away = {}, {}
     if config.validate:
         for which, seasons in (("development", DEVELOPMENT), ("final", FINAL)):
-            sums[which] = pl.concat(validate.experiment(root, config, (y, y), log=log)[1] for y in seasons)
-    return finish(validate.fit_all(root, config, log=log), sums, root)
+            for y in seasons:
+                pooled, found = validate.experiment(root, config, (y, y), log=log)
+                sums.setdefault(which, []).append(found)
+                if (root / "places.parquet").exists():
+                    away.setdefault(which, []).append(validate.local_experiment(root, pooled, config, (y, y), log=log)[1])
+    pooled = validate.fit_all(root, config, log=log)
+    if (root / "places.parquet").exists():
+        validate.add_local(root, pooled, config, log=log)
+    joined = lambda held: {which: pl.concat(parts) for which, parts in held.items()}
+    return finish(pooled, joined(sums), joined(away), root)
 
 
-def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], root: Path) -> tuple[learn.Pooled, Report]:
-    """Attach the stages and the scores to a fitted model. ``sums`` holds those of the development and final seasons."""
+def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], away: dict[str, pl.DataFrame], root: Path,
+           ) -> tuple[learn.Pooled, Report]:
+    """Attach the stages and the scores to a fitted model. ``sums`` holds those of the development and final seasons, and
+    ``away`` the same for the local layer. Every choice is made on the first and reported on the second."""
     pooled.bulletins = read_bulletins(root, pooled.table)
     if not sums:
-        return pooled, Report(pl.DataFrame(), pl.DataFrame(), pl.DataFrame(), ["The model was not scored."])
+        return pooled, Report(pl.DataFrame(), pl.DataFrame(), notes=["The model was not scored."])
     pooled.stage, pooled.nbm_bands = stage, bands = validate.choose(sums["development"])
     final = validate.with_model(sums["final"], stage, bands)
     begin, end = datetime(FINAL[0], 7, 1), datetime(FINAL[-1] + 1, 6, 30)
@@ -103,4 +113,11 @@ def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], root: Path) -> t
         if bands.get(variable):
             where = ", ".join(BAND_NAMES[b] for b in bands[variable])
             notes.append(f"{NAMES[variable]}: calibrated NBM did at least as well at {where}, so forecasts there use it.")
-    return pooled, Report(validate.summary(final), validate.comparisons(final), pl.DataFrame(), notes)
+    places = pl.DataFrame()
+    if away:
+        kept = validate.choose_local(away["development"])
+        places = validate.places(away["final"])
+        notes += [f"{NAMES[v]}: the local layer did not improve the score away from airports and is not used."
+                  for v in pooled.local if v not in kept]
+        pooled.local = {v: layer for v, layer in pooled.local.items() if v in kept}
+    return pooled, Report(validate.summary(final), validate.comparisons(final), notes=notes, places=places)

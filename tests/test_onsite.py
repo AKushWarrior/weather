@@ -14,17 +14,17 @@ def _sites(n: int = 24, slope: float = 3.0, seed: int = 0):
 def test_a_trait_that_matters_reaches_a_site_without_readings():
     traits, truth, seen, noise = _sites()
     known = np.arange(24) < 20
-    values, strength, explained = onsite._spread_out(np.where(known, seen, 0), np.where(known, noise, np.inf), known, traits)
-    assert np.isfinite(strength) and explained > 0.8
+    values, effects, explained = onsite._spread_out(np.where(known, seen, 0), np.where(known, noise, np.inf), known, traits)
+    assert abs(effects[0] - 3) < 0.5 and explained > 0.8
     assert np.abs(values - truth)[~known].max() < 1.2
 
 
 def test_a_trait_that_does_not_matter_gets_no_weight():
     traits, _, seen, noise = _sites(slope=0.0, seed=3)
     known = np.ones(24, dtype=bool)
-    values, strength, _ = onsite._spread_out(seen, noise, known, traits)
+    values, effects, _ = onsite._spread_out(seen, noise, known, traits)
     # The shared shift is still learned.
-    assert strength is not None and strength > 10
+    assert effects is None or abs(effects[0]) < 0.2
     assert abs(values.mean() - seen.mean()) < 0.1
 
 

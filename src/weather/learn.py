@@ -756,6 +756,8 @@ class Pooled:
     stage: dict[str, str] = field(default_factory=dict)
     #: What sets a place apart from the airports around it (``local.Local``), by variable.
     local: dict = field(default_factory=dict)
+    #: What each training place taught (``tune.Taught``), from which the local layer is tuned to a caller's points.
+    taught: object = None
     #: The lead bands where NBM on its own did better, by variable.
     nbm_bands: dict[str, tuple[int, ...]] = field(default_factory=dict)
 

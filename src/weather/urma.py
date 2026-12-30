@@ -187,3 +187,22 @@ def relief(atlas: dict[str, np.ndarray]) -> np.ndarray:
 
     return np.stack([field - uniform_filter(field, 2 * BLOCK + 1, mode="nearest") for name in VARIABLES
                      for field in atlas[name]])
+
+
+#: The step in which the file a caller downloads holds the relief, in °F or shares of the wind. A typical value is 0.25.
+_STEP = 0.01
+
+
+def pack(whole: np.ndarray, grid: Lambert = GRID) -> np.ndarray:
+    """``relief`` in whole steps, each cell less the one to its west. Neighbors are alike, so this compresses well. Cells
+    outside the lower 48 states are left as zeros."""
+    corner = np.array([[a, b] for a in (24.0, 50.0) for b in (-125.5, -96.0, -66.0)])
+    row, column = grid.cell(corner[:, 0], corner[:, 1])
+    out = np.zeros(whole.shape, np.int16)
+    cut = (slice(None), slice(max(int(row.min()), 0), int(row.max()) + 2), slice(max(int(column.min()), 0), int(column.max()) + 2))
+    out[cut] = np.rint(np.nan_to_num(whole[cut]) / _STEP)
+    return np.diff(out, axis=2, prepend=np.int16(0))
+
+
+def unpack(held: np.ndarray) -> np.ndarray:
+    return np.cumsum(held, axis=2, dtype=np.int16).astype(np.float32) * np.float32(_STEP)

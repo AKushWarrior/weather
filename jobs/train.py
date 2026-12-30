@@ -2,6 +2,8 @@
 
     modal run jobs/train.py::cases
     modal run jobs/train.py::score --name dev --seasons 2021,2022,2023
+    modal run jobs/train.py::local --name dev --seasons 2021,2022,2023
+    modal run jobs/train.py::release --development dev --final final
 """
 
 import modal
@@ -110,7 +112,7 @@ def score(name: str, seasons: str = "2021,2022,2023", variables: str = "t,wind,w
         print(done, flush=True)
 
 
-@app.function(image=image, volumes=MOUNT, cpu=16, memory=65536, timeout=2 * 3600)
+@app.function(image=image, volumes=MOUNT, cpu=16, memory=98304, timeout=2 * 3600)
 def local_fold(name: str, first: int, last: int, share: float, changes: dict):
     """Fit the local layer on top of the model ``fold`` saved, and score it on the same season."""
     import pickle
@@ -139,9 +141,96 @@ def local_fold(name: str, first: int, last: int, share: float, changes: dict):
 
 
 @app.local_entrypoint()
-def local(name: str, seasons: str = "2021,2022,2023", share: float = 0.3, changes: str = "{}"):
+def local(name: str, seasons: str = "2021,2022,2023", share: float = 1.0, changes: str = "{}"):
     import json
 
     asks = [(name, int(y), int(y), share, json.loads(changes)) for y in seasons.split(",")]
     for done in local_fold.starmap(asks, return_exceptions=True, order_outputs=False):
         print(done, flush=True)
+
+
+@app.function(image=image, volumes=MOUNT, cpu=4, memory=32768, timeout=1800)
+def relief():
+    """How each point of the country stands out in URMA, as the file a caller downloads."""
+    import lzma
+    from pathlib import Path
+
+    import numpy as np
+    import polars as pl
+
+    from weather import pool, urma
+
+    with np.load(Path(ROOT) / "atlas.npz") as held:
+        whole = urma.relief({k: held[k] for k in urma.VARIABLES})
+    small = urma.pack(whole)
+    path = Path(ROOT) / "release" / pool.RELIEF
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, relief=small)
+    volume.commit()
+    table = pl.read_parquet(Path(ROOT) / "places.parquet")
+    at = lambda field: urma.GRID.at(field, table["latitude"].to_numpy(), table["longitude"].to_numpy())
+    return {"file": path.name, "megabytes": path.stat().st_size / 1e6, "as xz": len(lzma.compress(small.tobytes(), preset=3)) / 1e6,
+            "largest error at a place": float(np.abs(at(urma.unpack(small)) - at(whole)).max()), "typical size": float(np.nanstd(whole))}
+
+
+@app.function(image=image, volumes=MOUNT, cpu=16, memory=98304, timeout=4 * 3600)
+def whole(name: str, variable: str):
+    """Train one variable on every season and station."""
+    import pickle
+    import time
+    from pathlib import Path
+
+    from weather import validate
+    from weather.config import TrainConfig
+
+    volume.reload()
+    start = time.time()
+
+    def log(*said):
+        print(f"[{time.time() - start:6.0f} s] {name}:", *said, flush=True)
+
+    pooled = validate.fit_all(ROOT, TrainConfig(threads=16), (variable,), log=log)
+    path = Path(ROOT) / "runs" / name / f"{variable}.pickle"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(pickle.dumps(pooled))
+    volume.commit()
+    return variable, time.time() - start
+
+
+@app.function(image=image, volumes=MOUNT, cpu=16, memory=98304, timeout=2 * 3600)
+def finish(name: str, development: str, final: str):
+    """Join the variables, add the local layer, the stages, and the scores, and write the file a caller downloads."""
+    import pickle
+    from pathlib import Path
+
+    import polars as pl
+
+    from weather import files, pool, validate
+    from weather.config import TrainConfig
+
+    volume.reload()
+    runs = Path(ROOT) / "runs"
+    parts = [pickle.loads((runs / name / f"{v}.pickle").read_bytes()) for v in ("t", "wind", "wet")]
+    pooled = parts[0]
+    for part in parts[1:]:
+        pooled.fitted |= part.fitted
+    validate.add_local(ROOT, pooled, TrainConfig(threads=16), log=lambda *said: print(*said, flush=True))
+    read = lambda end: {which: pl.concat(pl.read_parquet(runs / run / f"{y}{end}.parquet") for y in seasons) for which, run, seasons
+                        in (("development", development, pool.DEVELOPMENT), ("final", final, pool.FINAL))}
+    made = pool.finish(pooled, read(""), read("_local"), Path(ROOT))
+    path = Path(ROOT) / "release" / pool.FITTED
+    files.save(path, made)
+    volume.commit()
+    return {"file": path.name, "megabytes": path.stat().st_size / 1e6, "stages": pooled.stage, "bands": pooled.nbm_bands,
+            "local": sorted(pooled.local)}
+
+
+@app.local_entrypoint()
+def release(development: str = "", final: str = "", only: str = ""):
+    if only in ("", "relief"):
+        print(relief.remote(), flush=True)
+    if only in ("", "fit"):
+        for done in whole.starmap([("whole", v) for v in ("t", "wind", "wet")]):
+            print(done, flush=True)
+    if only in ("", "fit", "finish"):
+        print(finish.remote("whole", development, final), flush=True)

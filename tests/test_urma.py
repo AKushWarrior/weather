@@ -40,3 +40,10 @@ def test_the_atlas_recovers_a_daily_cycle():
         total += x * (x * truth).sum(0)
     flat = np.linalg.solve(gram.transpose(2, 3, 0, 1), total.transpose(1, 2, 0)[..., None])[..., 0]
     np.testing.assert_allclose(flat.transpose(2, 0, 1), truth, atol=1e-6)
+
+
+def test_the_packed_relief_comes_back_within_half_a_step():
+    small = urma.Lambert(40, 50, 35.0, -100.0, 25.0, -95.0, 2539.703)
+    whole = np.random.default_rng(0).normal(0, 0.3, (3, 40, 50))
+    back = urma.unpack(urma.pack(whole, small))
+    assert np.abs(back - whole).max() < 0.0051

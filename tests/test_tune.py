@@ -23,7 +23,7 @@ def world():
     lessons = local.Lessons(np.arange(n), value, noise, np.eye(local.BASIS))
     layer = local.Local("t", lessons.surface(np.arange(n), sites, trait, network), 1.0)
     points = Sites(*(rng.uniform(low, high, 40) for low, high in ((35, 43), (-103, -89))), *(np.full(40, v) for v in (300.0, 0.0, 20.0, 0.0)))
-    return {"t": layer}, tune.Taught(sites, trait, network, block, {"t": lessons}), points, np.zeros((40, 3))
+    return {"t": layer}, tune.Taught(sites, trait, network, {"t": lessons}), points, np.zeros((40, 3))
 
 
 def warm(latitude, longitude):

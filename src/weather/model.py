@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -11,6 +11,7 @@ import numpy as np
 import polars as pl
 
 from . import cases, dist, drift, files, gefs, history, learn, live, local, onsite, terrain
+from . import features as traits
 from .cases import BLEND, FORECAST
 from .config import TrainConfig
 from .grid import Sampler
@@ -19,6 +20,7 @@ from .onsite import Correction
 from .place import Sites
 from .report import Report
 from .stations import LOWER_48
+from .tune import Tuned, tune
 
 #: A location this close to a station, in km, is taken to be the station.
 _AT_STATION = 1.0
@@ -64,8 +66,13 @@ class Chance:
 
 @dataclass(frozen=True)
 class Forecast:
-    """Forecasts for windows that start at ``valid_times``: mean temperature in degrees Fahrenheit, mean wind speed at
-    10 m in mph, and whether at least 0.01 inch of precipitation falls."""
+    """Forecasts for windows that start at ``valid_times``: mean temperature in degrees Fahrenheit, mean wind speed in
+    mph, and whether at least 0.01 inch of precipitation falls.
+
+    ``wind_speed`` is the wind at the location, as its own ground, trees, and buildings leave it, 10 m up.
+    ``open_wind_speed`` is the wind an airport there would measure, 10 m over open, level ground. Use the first for what
+    people at the location feel, and the second as the input to a calculation that adds the surroundings itself.
+    """
 
     issue_time: datetime
     #: The start of the GEFS run used.
@@ -73,6 +80,7 @@ class Forecast:
     valid_times: list[datetime]
     temperature: Distribution
     wind_speed: Distribution
+    open_wind_speed: Distribution
     precipitation: Chance
 
     def to_frame(self) -> pl.DataFrame:
@@ -80,7 +88,8 @@ class Forecast:
         times, locations = self.precipitation.mean.shape
         out = {"valid_time": np.repeat(np.array(self.valid_times, dtype="datetime64[us]"), locations),
                "location": np.tile(np.arange(locations), times)}
-        for name, held in (("temperature", self.temperature), ("wind_speed", self.wind_speed)):
+        for name, held in (("temperature", self.temperature), ("wind_speed", self.wind_speed),
+                           ("open_wind_speed", self.open_wind_speed)):
             low, high = held.quantile(0.1), held.quantile(0.9)
             out |= {name: held.mean.ravel(), f"{name}_p10": low.ravel(), f"{name}_p90": high.ravel()}
         return pl.DataFrame(out | {"precipitation": self.precipitation.mean.ravel()})
@@ -137,12 +146,15 @@ class WeatherModel:
             if variable == "wet":
                 out[variable] = Chance((1 / (1 + np.exp(-where))).reshape(len(lead), n))
                 continue
+            shaped = lambda at, wide, levels=levels, v=variable: learn.quantiles(v, at, wide, levels).reshape(len(lead), n, -1)
+            if variable == "wind":
+                out["open"] = Distribution(shaped(where, scale))
             if variable in self.apart:
                 where, scale = self.pooled.local[variable].move(batch, ground.sites.longitude, self.apart[variable], where, scale)
-            q = learn.quantiles(variable, where, scale, levels).reshape(len(lead), n, -1)
+            q = shaped(where, scale)
             out[variable] = Distribution(q + self.correction.shift[None, :, None] if variable == "t"
                                          else q * self.correction.ratio[None, :, None])
-        return Forecast(issue, run, times, out["t"], out["wind"], out["wet"])
+        return Forecast(issue, run, times, out["t"], out["wind"], out["open"], out["wet"])
 
     def history(self, start: datetime, end: datetime) -> pl.DataFrame:
         """Past conditions at each location for every hour from ``start`` through ``end``, in UTC.
@@ -270,16 +282,17 @@ def _nearest(points: pl.DataFrame, table: pl.DataFrame, most: int = 3) -> tuple[
     return pl.DataFrame(rows), index
 
 
-def _apart(pooled: Pooled, points: pl.DataFrame, index: np.ndarray, config: TrainConfig) -> dict[str, np.ndarray]:
-    """The local layer's coefficients at each location. A location at a station gets zeros, because the station's own
-    record already holds its difference."""
+def _apart(pooled: Pooled, points: pl.DataFrame, index: np.ndarray, given, config: TrainConfig) -> Tuned:
+    """The local layer, tuned to the locations. A location at a station gets zeros, because the station's own record
+    already holds its difference."""
     if not pooled.local:
-        return {}
+        return Tuned({}, pl.DataFrame(), pl.DataFrame(), [])
     from .pool import atlas
 
     sites = Sites.of(points)
-    trait, _ = local.traits(points, atlas(config, sites))
-    return {name: np.where(index[:, None] >= 0, 0.0, held.surface.at(sites, trait)) for name, held in pooled.local.items()}
+    ground, _ = local.traits(points, atlas(config, sites))
+    made = tune(pooled.local, pooled.taught, sites, ground, given)
+    return replace(made, coefficients={v: np.where(index[:, None] >= 0, 0.0, c) for v, c in made.coefficients.items()})
 
 
 def train_weather_model(locations, features=None, *, observations=None, config: TrainConfig | None = None) -> WeatherModel:
@@ -287,9 +300,17 @@ def train_weather_model(locations, features=None, *, observations=None, config: 
 
     ``locations`` holds rows of latitude and longitude in degrees, anywhere in the lower 48 states.
 
-    ``features`` holds one row for each location with traits that its coordinates cannot tell, such as the height of a
-    sensor. They count only with ``observations``: the model learns from airports, and an airport's weather says nothing
-    about a trait of another site. Without readings they get zero weight, and the report says so.
+    ``features`` describes the locations by traits of any types: numbers, text, and booleans, with None for what is
+    missing. Whole numbers are read as amounts, so write codes that stand for categories as text. There are two ways to
+    give them:
+
+    - A table with one row for each location: a data frame, a dict of columns, an array, or a list of rows. Its effects
+      are learned from the training places within 5 km of a location, which suits a trait of the area, such as a land
+      use, and from ``observations``, which a trait of the site itself needs, such as the height of a sensor.
+    - A function that takes arrays of latitude and longitude and returns such a table. It is read at training places
+      too, so its effects are learned from thousands of them.
+
+    A feature that does not help at places left out ends with zero weight, and the report says so.
 
     ``observations`` holds readings taken at the locations: rows of location index, time in UTC, variable
     (``"temperature"`` in degrees Fahrenheit or ``"wind_speed"`` in mph), and value.
@@ -298,23 +319,19 @@ def train_weather_model(locations, features=None, *, observations=None, config: 
 
     config = config or TrainConfig()
     points = describe(locations)
-    if features is not None:
-        features = np.asarray(features, dtype=float)
-        features = features[:, None] if features.ndim == 1 else features
-        if len(features) != len(points) or not np.isfinite(features).all():
-            raise ValueError(f"features must hold one complete row for each of the {len(points)} locations")
+    if features is not None and not callable(features):
+        features = traits.table(features)
+        if features.height != points.height:
+            raise ValueError(f"features holds {features.height} rows for {points.height} locations")
     pooled, scored = pooled_model(config)
     near, index = _nearest(points, pooled.table)
-    apart = _apart(pooled, points, index, config)
-    notes = list(scored.notes)
-    if observations is None:
-        correction = Correction.none(len(points))
-        if features is not None:
-            notes.append("The features have zero weight. Without observations at the locations, their effect can't be "
-                         "estimated.")
-    else:
-        correction = onsite.fit(points, features, observations, pooled.table, pooled.messenger.kriging, apart)
-        notes += correction.notes
-    report = Report(scored.scores, scored.comparisons, near, notes)
-    return WeatherModel(pooled, points, index, correction, report, config, apart)
-
+    tuned = _apart(pooled, points, index, features, config)
+    correction, effects = Correction.none(len(points)), [tuned.effects]
+    if observations is not None:
+        held = features(points["latitude"].to_numpy(), points["longitude"].to_numpy()) if callable(features) else features
+        correction, more = onsite.fit(points, None if held is None else traits.table(held), observations, pooled.table,
+                                      pooled.messenger.kriging, tuned.coefficients)
+        effects.append(more)
+    report = replace(scored, stations=near, notes=scored.notes + tuned.notes + correction.notes, tuning=tuned.checks,
+                     features=pl.concat([e for e in effects if e.height] or [pl.DataFrame()]))
+    return WeatherModel(pooled, points, index, correction, report, config, tuned.coefficients)

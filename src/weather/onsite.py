@@ -4,7 +4,7 @@ The model already forecasts the weather an ordinary station would have at the si
 sheltered courtyard, a sensor on a mast. That difference shows up in past readings without any forecast, as the site's
 reading minus what the stations around it say for the same hour, so it can be learned from any years with readings.
 
-Traits of the sites (``features``) enter as a ridge regression on those differences. Its strength is chosen by leaving
+Traits of the sites (``given``) enter as a ridge regression on those differences. Its strength is chosen by leaving
 out one location at a time, and a trait that does not help at locations left out ends with a weight of zero.
 """
 
@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import polars as pl
 
-from . import cases, learn, local, stations
+from . import cases, features, learn, local, stations
 from .place import Kriging, Sites
 
 #: Stations read around each site.
@@ -80,10 +80,9 @@ def _by_ridge(x: np.ndarray, y: np.ndarray, weight: np.ndarray, strength: float)
 
 
 def _spread_out(difference: np.ndarray, noise: np.ndarray, known: np.ndarray, traits: np.ndarray) -> tuple:
-    """The difference at every location, from those with readings: ``(values, strength or None, share explained)``."""
+    """The difference at every location, from those with readings: ``(values, effects or None, share explained)``."""
     n = len(known)
-    x = np.zeros((n, 0)) if traits.shape[1] == 0 else (traits - traits[known].mean(0)) / np.maximum(
-        traits[known].std(0), 1e-9)
+    x = traits - traits[known].mean(0)
     d, v = difference[known], noise[known]
     between = max(float(np.var(d, ddof=1) - v.mean()), 0.0) if len(d) > 1 else float(d[0] ** 2 / 2) if len(d) else 0.0
     weight = 1 / (between + v)
@@ -101,17 +100,18 @@ def _spread_out(difference: np.ndarray, noise: np.ndarray, known: np.ndarray, tr
         found = float(np.average((d - guess) ** 2, weights=weight))
         if found < miss:
             best, miss = strength, found
-    base = np.zeros(n)
+    base, effects = np.zeros(n), None
     if best is not None:
         mean = np.average(d, weights=weight)
         base = np.full(n, mean)
         if np.isfinite(best):
-            base += x @ _by_ridge(x[known], d - mean, weight, best)
+            effects = _by_ridge(x[known], d - mean, weight, best)
+            base += x @ effects
     # A site with readings of its own moves from the shared guess toward them, by how much they can be trusted.
     left = max(miss - float(v.mean()), 1e-6) if len(d) else 0.0
     own = np.where(known, left / (left + noise), 0.0)
     explained = 1 - miss / max(float(np.average(d**2, weights=weight)), 1e-12) if len(d) else 0.0
-    return base + own * (np.where(known, difference, 0.0) - base), best, explained
+    return base + own * (np.where(known, difference, 0.0) - base), effects, explained
 
 
 def _set_apart(said: np.ndarray, wind: np.ndarray, hours: np.ndarray, site: Sites, coefficients: np.ndarray, k: int,
@@ -125,12 +125,14 @@ def _set_apart(said: np.ndarray, wind: np.ndarray, hours: np.ndarray, site: Site
     return said + by if k == 0 else said * np.clip(1 + by, 0.25, 3.0)
 
 
-def fit(points: pl.DataFrame, features: np.ndarray | None, observations, table: pl.DataFrame,
-        kernels: dict[str, Kriging], apart: dict[str, np.ndarray] | None = None) -> Correction:
-    """``kernels`` are the ones that carry a reading's error from station to station, by ``gap_t`` and ``gap_wind``, and
+def fit(points: pl.DataFrame, given: pl.DataFrame | None, observations, table: pl.DataFrame,
+        kernels: dict[str, Kriging], apart: dict[str, np.ndarray] | None = None) -> tuple[Correction, pl.DataFrame]:
+    """The correction, and the effect of each feature in it. ``given`` is ``features.table`` of the caller's features,
+    ``kernels`` are the ones that carry a reading's error from station to station, by ``gap_t`` and ``gap_wind``, and
     ``apart`` is the local layer's coefficients at the points."""
     n = len(points)
-    traits = np.zeros((n, 0)) if features is None else np.asarray(features, dtype=float).reshape(n, -1)
+    encoder = None if given is None else features.Encoder.of(given)
+    traits, found = np.zeros((n, 0)) if encoder is None else encoder.matrix(given), []
     readings = tidy(observations)
     if not readings["location"].is_between(0, n - 1).all():
         raise ValueError(f"observations names a location outside 0 to {n - 1}")
@@ -171,17 +173,20 @@ def fit(points: pl.DataFrame, features: np.ndarray | None, observations, table: 
             known[i] = np.isfinite(noise[i])
         if not known.any():
             continue
-        values, strength, explained = _spread_out(difference, noise, known, traits)
+        values, effects, explained = _spread_out(difference, noise, known, traits)
         if variable == "temperature":
             out.shift = values
         else:
             out.ratio = np.exp(values)
         said = f"{variable}: corrected from readings at {int(known.sum())} locations."
         if traits.shape[1]:
-            used = strength is not None and np.isfinite(strength)
-            said += (f" The features enter with a ridge of {strength:.3g}." if used
-                     else " The features did not help at locations left out, so they have zero weight.")
+            if effects is None:
+                said += " The features did not help at locations left out, so they have zero weight."
+            else:
+                felt = effects if variable == "temperature" else 100 * (np.exp(effects) - 1)
+                found += [{"variable": variable, "learned_from": "observations", "feature": name, "level": level,
+                           "effect": float(e)} for (name, level), e in zip(encoder.names, felt)]
         if known.sum() > 1:
             said += f" At locations left out, the shared part explains {100 * max(explained, 0):.0f} percent."
         out.notes.append(said)
-    return out
+    return out, pl.DataFrame(found)

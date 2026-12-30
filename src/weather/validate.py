@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import cases, climate, dist, drift, learn, local, store, urma
+from . import cases, climate, dist, drift, learn, local, store, tune, urma
 from .cases import BAND_NAMES, usable
 from .config import TrainConfig
 from .learn import AWAY, OWN, Batch, Network
@@ -355,11 +355,11 @@ class Apart:
                    hidden[near], years, runs, load_contrasts(root, years), networks)
 
     def read(self, begin: int, end: int, share: float) -> tuple[Batch, dict[str, tuple[np.ndarray, np.ndarray]]]:
-        """Cases one to three days ahead, and what the pooled model says of each. Airports are half as many."""
+        """Cases one to three days ahead, and what the pooled model says of each."""
         parts = []
         for k, name in enumerate(self.sets):
             if k == 0:
-                batch = load(self.root, "operational", self.years, self.keep, self.runs, begin, end, share / 2, 5)
+                batch = load(self.root, "operational", self.years, self.keep, self.runs, begin, end, share, 5)
                 batch = batch[batch.frame["lead"] <= PLACE_LEAD]
                 for near_name, far_name in zip(cases.BLEND, cases.FAR):
                     batch.frame[near_name] = batch.frame.pop(far_name)
@@ -395,7 +395,7 @@ def habits_alone(lessons: local.Lessons, network: np.ndarray) -> np.ndarray:
     return out
 
 
-def local_experiment(root: str | Path, pooled: learn.Pooled, config: TrainConfig, test: tuple[int, int], share: float = 0.3,
+def local_experiment(root: str | Path, pooled: learn.Pooled, config: TrainConfig, test: tuple[int, int], share: float = 1.0,
                      log=print) -> tuple[dict[str, local.Local], pl.DataFrame, dict]:
     """Fit ``local`` on the seasons before the first of ``test`` and score it through the last of them.
 
@@ -420,12 +420,12 @@ def local_experiment(root: str | Path, pooled: learn.Pooled, config: TrainConfig
         later = local.Lessons.of(variable, checked, y, where, scale, held.sites.longitude)
         for span, lessons in (("train", taught[variable]), ("test", later)):
             studied |= {f"{variable}_{span}_{f}": getattr(lessons, f) for f in ("kept", "value", "noise", "square")}
-        place = layer.surface.at(held.sites, held.trait)
+        place = layer.surface.at(held.sites, held.trait, held.network == local.AT_AIRPORTS)
         ways = {"habit": habits_alone(taught[variable], held.network), "bare": place,
                 "local": place + layer.surface.habits(held.network)}
         for method in ("pooled", *ways):
             a, b = (where, scale) if method == "pooled" else layer.move(checked, held.sites.longitude, ways[method], where, scale)
-            cdf, middle = dist.CDF[variable](y, a, b), dist.QUANTILE[variable](0.5, a, b)
+            cdf, middle = dist.CDF[variable](learn.as_range(variable, y), a, b), dist.QUANTILE[variable](0.5, a, b)
             frame = pl.DataFrame({
                 "week": checked.frame["init"] // 168, "place": checked.point,
                 "score": dist.CRPS[variable](y, a, b)[0], "error": np.abs(y - middle), "lean": y - middle,
@@ -486,7 +486,8 @@ def comparisons(sums: pl.DataFrame) -> pl.DataFrame:
     return pl.DataFrame(rows).sort("variable", "group", maintain_order=True)
 
 
-def fit_all(root: str | Path, config: TrainConfig, share: float = 1.0, past_share: float = 0.5, log=print) -> learn.Pooled:
+def fit_all(root: str | Path, config: TrainConfig, variables=learn.VARIABLES, share: float = 1.0, past_share: float = 0.5,
+            log=print) -> learn.Pooled:
     """Train on every season and every station. This is the model a caller gets, after ``experiment`` has scored its
     twin on what the twin never saw."""
     table = pl.read_parquet(Path(root) / "stations.parquet")
@@ -503,8 +504,36 @@ def fit_all(root: str | Path, config: TrainConfig, share: float = 1.0, past_shar
     recent, late = recent[near], late[near]
     everyone = np.arange(len(table))
     pooled, _ = learn.train(table, everyone, past, recent, state, load_tallies(root, list(store.YEARS), keep), late, config,
-                            log=log)
+                            variables, log)
     pooled.drift = revised
-    if (Path(root) / "places.parquet").exists():
-        pooled.local = Apart.of(root, pooled, config, 2026, 0.0).fit(end, 0.5 * share, log)[0]
     return pooled
+
+
+def add_local(root: str | Path, pooled: learn.Pooled, config: TrainConfig, share: float = 0.5, log=print) -> None:
+    """Fit the local layer on every season and place, and attach it with the lessons it came from."""
+    held = Apart.of(root, pooled, config, 2026, 0.0)
+    pooled.local, lessons = held.fit(int(held.runs.max()) + 1, share, log)
+    pooled.taught = tune.Taught(held.sites, held.trait, held.network.astype(str), lessons)
+
+
+def places(sums: pl.DataFrame) -> pl.DataFrame:
+    """The local layer against the airport model at stations of each kind, from the sums of ``local_experiment``. Both
+    have the habit of the station's network added, so that the difference is what was learned about places."""
+    rows = []
+    for (variable, group, kind), part in sums.group_by("variable", "group", "kind", maintain_order=True):
+        found = compare(part, "local", "habit")
+        if found["weeks"] < 8:
+            continue
+        mean = {(m, c): x for m, *held in part.group_by("method").agg(
+            pl.col("score").sum() / pl.col("n").sum(), pl.col("inside").sum() / pl.col("n").sum()).rows()
+            for c, x in zip(("score", "inside"), held)}
+        rows.append({"variable": variable, "group": group, "kind": kind, "stations": part["place"].n_unique(),
+                     "without": mean["habit", "score"], "with_layer": mean["local", "score"], **found,
+                     "inside": mean["local", "inside"]})
+    return pl.DataFrame(rows).sort("variable", "group", maintain_order=True) if rows else pl.DataFrame()
+
+
+def choose_local(sums: pl.DataFrame) -> tuple[str, ...]:
+    """The variables whose local layer beat the airport model at places away from airports that it never saw."""
+    away = sums.filter(pl.col("kind") != "airport", pl.col("group") == "unseen")
+    return tuple(v for v in local.VARIABLES if compare(away.filter(pl.col("variable") == v), "local", "habit")["high"] < 0)
