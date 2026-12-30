@@ -239,9 +239,10 @@ def local_directions(name: str, seasons: str = "2021,2022,2023", share: float = 
         print(done, flush=True)
 
 
-@app.function(image=image, volumes=MOUNT, cpu=16, memory=131072, timeout=2 * 3600)
-def past_fold(name: str, first: int, last: int):
-    """Learn to correct the 1 km analysis before a season, and score it there."""
+@app.function(image=image, volumes=MOUNT, cpu=16, memory=196608, timeout=2 * 3600, retries=1)
+def past_weather(name: str, base: str, test: int | None, nearest: int):
+    """Learn to correct one analysis of past weather, and score it over the year from July of ``test`` where one is given.
+    ``nearest`` airports correct each hour."""
     import pickle
     import time
     from pathlib import Path
@@ -253,20 +254,25 @@ def past_fold(name: str, first: int, last: int):
     start = time.time()
 
     def log(*said):
-        print(f"[{time.time() - start:6.0f} s] {name} {first}:", *said, flush=True)
+        print(f"[{time.time() - start:6.0f} s] {name} {test or 'whole'}:", *said, flush=True)
 
-    fitted, sums = validate.history_experiment(ROOT, TrainConfig(threads=16), (first, last), log)
+    fitted, sums = validate.learn_past(ROOT, TrainConfig(threads=16), base, test, log, nearest)
     folder = Path(ROOT) / "runs" / name / "parts"
     folder.mkdir(parents=True, exist_ok=True)
-    sums.write_parquet(folder / f"{first}_history.parquet")
-    (folder / f"{first}_history.pickle").write_bytes(pickle.dumps(fitted))
+    if sums is not None:
+        sums.write_parquet(folder / f"{test}_{base}.parquet")
+    (folder / f"{test or 'whole'}_{base}.pickle").write_bytes(pickle.dumps(fitted))
     volume.commit()
-    return first, "history", time.time() - start
+    return base, test, time.time() - start
 
 
 @app.local_entrypoint()
-def history(name: str, seasons: str = "2021,2022,2023"):
-    for done in past_fold.starmap([(name, int(y), int(y)) for y in seasons.split(",")], return_exceptions=True, order_outputs=False):
+def history(name: str = "history", seasons: str = "2021,2022,2023", bases: str = "ERA5,AORC,GEFS", whole: bool = False,
+            nearest: int = 16):
+    """Score the corrections of past weather, or with ``whole`` fit the ones a caller gets on every hour and station."""
+    tests = [None] if whole else [int(y) for y in seasons.split(",")]
+    asks = [(name, base, y, nearest) for base in bases.split(",") for y in tests if whole or (base, y) != ("GEFS", 2020)]
+    for done in past_weather.starmap(asks, return_exceptions=True, order_outputs=False):
         print(done, flush=True)
 
 
@@ -334,9 +340,10 @@ def whole(name: str, variable: str):
 
 
 @app.function(image=image, volumes=MOUNT, cpu=16, memory=98304, timeout=2 * 3600)
-def finish(name: str, development: str, final: str, turning: str):
+def finish(name: str, development: str, final: str, turning: str, history: str):
     """Join the variables, add the local layer, the stages, and the scores, and write the file a caller downloads.
-    ``turning`` is the development run that holds direction, or is empty where ``development`` does."""
+    ``turning`` is the development run that holds direction, or is empty where ``development`` does. ``history`` is the run
+    that scored the corrections of past weather."""
     import pickle
     from pathlib import Path
 
@@ -371,7 +378,8 @@ def finish(name: str, development: str, final: str, turning: str):
             held[which] = pl.concat([pl.read_parquet(p) for p in paths], how="diagonal_relaxed")
         return held
 
-    made = pool.finish(pooled, read(""), read("_local"), Path(ROOT))
+    past = [pl.read_parquet(p) for p in sorted((runs / history / "parts").glob("*.parquet"))] if history else []
+    made = pool.finish(pooled, read(""), read("_local"), Path(ROOT), pl.concat(past) if past else None)
     pooled.until = validate.taught_until(ROOT)
     path = Path(ROOT) / "release" / pool.FITTED
     files.save(path, made)
@@ -437,12 +445,30 @@ def pasts(development: str, final: str, turning: str = "", editions: str = "edit
         print(done, flush=True)
 
 
+@app.function(image=image, volumes=MOUNT, cpu=2, memory=16384, timeout=1800)
+def past_corrections(name: str):
+    """Write the file behind ``WeatherModel.history``, from the fits that ``history --whole`` made."""
+    import pickle
+    from pathlib import Path
+
+    from weather import files, pool
+
+    volume.reload()
+    parts, path = Path(ROOT) / "runs" / name / "parts", Path(ROOT) / "release" / pool.PAST_WEATHER
+    files.save(path, {base: pickle.loads((parts / f"whole_{base}.pickle").read_bytes()) for base in ("ERA5", "AORC", "GEFS")})
+    volume.commit()
+    return {"file": path.name, "megabytes": path.stat().st_size / 1e6}
+
+
 @app.local_entrypoint()
-def release(development: str = "", final: str = "", only: str = "", variables: str = "t,wind,wet,direction", turning: str = ""):
+def release(development: str = "", final: str = "", only: str = "", variables: str = "t,wind,wet,direction", turning: str = "",
+            history: str = ""):
     if only in ("", "relief"):
         print(relief.remote(), flush=True)
     if only in ("", "fit", "whole"):
         for done in whole.starmap([("whole", v) for v in variables.split(",")]):
             print(done, flush=True)
     if only in ("", "fit", "finish"):
-        print(finish.remote("whole", development, final, turning), flush=True)
+        print(finish.remote("whole", development, final, turning, history), flush=True)
+    if history and only in ("", "history"):
+        print(past_corrections.remote(history), flush=True)

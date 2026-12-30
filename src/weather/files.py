@@ -34,6 +34,7 @@ def _classes() -> dict[str, type]:
         model,
         onsite,
         parent,
+        past,
         place,
         report,
         tune,
@@ -43,7 +44,7 @@ def _classes() -> dict[str, type]:
             direction.Compass, direction.Effects, direction.Family, direction.Needle, direction.Roses,
             direction.Setting, direction.Spread, drift.Drift, learn.Fitted, learn.Ground, learn.Messenger,
             learn.Offsets, learn.Pooled, learn.Shape, local.Lessons, local.Local, local.Shares, local.Surface, model.WeatherModel, onsite.Correction, parent.Parent,
-            place.Kriging, place.Sites, report.Report, tune.Taught)
+            past.Airports, past.Past, place.Kriging, place.Sites, report.Report, tune.Taught)
     return {c.__name__: c for c in held}
 
 

@@ -139,6 +139,32 @@ def analysis(limit: int = 0, early: bool = False):
           f"{sum(d['cpu'] for d in done) / max(len(done), 1):.0f} processor s each, {time.time() - start:.0f} s in all", flush=True)
 
 
+@app.function(image=image, volumes=MOUNT, cpu=2, memory=6144, timeout=3600, retries=2, max_containers=60, region="us-east")
+def guess_part(base: str, path: str):
+    from weather import store
+
+    return _timed(store.write_guess, base, path)
+
+
+@app.function(image=image, volumes=MOUNT)
+def analysis_files(folder: str) -> list[str]:
+    from pathlib import Path
+
+    volume.reload()
+    return [f"{folder}/{p.name}" for p in sorted((Path(ROOT) / folder).glob("*.npz"))]
+
+
+@app.local_entrypoint()
+def guesses(limit: int = 0):
+    """ERA5 and the first hours of GEFS runs, at the hours and points of both samples of the 1 km analysis. Run ``analysis``
+    first, with and without ``--early``."""
+    later = analysis_files.remote("analysis")
+    asks = [("ERA5", p) for p in analysis_files.remote("early") + later] + [("GEFS", p) for p in later]
+    done = list(guess_part.starmap(asks[: limit or None], return_exceptions=True, order_outputs=False))
+    failed = [str(d)[:300] for d in done if isinstance(d, Exception)]
+    print(f"{len(done) - len(failed)} of {len(asks)} parts, {len(failed)} failed", *failed[:3], flush=True)
+
+
 @app.local_entrypoint()
 def bend():
     """What the ground does to the wind at each cell of URMA."""

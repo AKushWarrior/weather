@@ -48,6 +48,65 @@ read its score from a final test year. Its score is the CRPS measured around the
 - At places away from airports the central 80 percent interval holds 78 to 80 percent of directions with the layer, and
   67 to 76 percent without it.
 
+## Precipitation amount
+
+The chance of precipitation and its amount are fitted together, and the amount is scored as the CRPS of the total in
+inches. NBM's bulletins have no amount in a form I could use, so the comparison is with raw GEFS, stage 1, and the
+climate. The trees of stage 3 are kept. The table is for stations left out, in hundredths of an inch.
+
+| Forecast | CRPS | Model minus this one |
+|---|---|---|
+| Model, stage 3 | 0.755 | |
+| Stage 1 | 0.760 | -0.005 [-0.006, -0.004] |
+| Climate | 0.852 | -0.097 [-0.107, -0.087] |
+| Raw GEFS | 0.902 | -0.147 [-0.155, -0.139] |
+
+The central 80 percent interval holds 80 percent of totals in every lead band.
+
+## Models for forecasts from past dates
+
+A model that serves issue times before July 2021 has no NBM to learn from, so its stages are chosen on its own scores,
+one choice for all such models. Temperature and precipitation keep three stages, and wind speed and direction keep
+four. Each model is scored on years it did not learn from, at the stations it was trained on. The table has the
+range over the seven models that serve July 1999 to June 2021.
+
+| Variable | Raw GEFS | Stage 1 | Model |
+|---|---|---|---|
+| Temperature, °F | 3.80 to 3.90 | 3.27 to 3.51 | 2.86 to 3.06 |
+| Wind speed, mph | 2.66 to 2.85 | 2.07 to 2.17 | 1.85 to 1.95 |
+| Wind direction, degrees | 31.3 to 34.7 | 29.5 to 30.3 | 28.0 to 29.0 |
+| Chance of precipitation, log loss | 0.39 to 0.42 | 0.21 to 0.23 | 0.21 to 0.23 |
+
+Issue times before 2000, and those from January to September 23, 2020, start from NOAA's older reforecast, whose model
+dates from 2012. A model of their own was taught on that reforecast's runs from 2000 to 2019. On the runs of 2020 it
+scores 2.85 °F and 1.89 mph, against 4.18 and 2.87 for the runs as published.
+
+## Past weather
+
+I chose the sources of past weather by their error at airports left out, year by year. The numbers are mean absolute
+errors after correction.
+
+| Source | 2000 to 2015 | 2016 to 2017 | 2018 to 2019 | 2020 to 2023 |
+|---|---|---|---|---|
+| AORC, temperature, °F | 2.81 | 1.44 | 1.30 | 1.26 |
+| ERA5, temperature, °F | 2.51 | 2.43 | 2.45 | 2.48 |
+| AORC, wind speed, mph | 3.12 | 3.14 | 2.14 | 1.69 |
+| ERA5, wind speed, mph | 2.88 | 2.91 | 2.88 | 2.89 |
+
+AORC therefore serves temperature from 2016 and the wind at the place from 2018, and ERA5 serves the years before. I
+accepted two losses to keep each record simple. A mix of both sources would have cut the temperature error before 2016
+from 2.51 to 2.33 °F. Correcting AORC's wind to the airports, too, would have cut its error in 2018 and 2019 from 2.34
+to 2.14 mph.
+
+- The open wind comes from ERA5 in every year. AORC's cells hold their own trees and buildings, and its change of
+  source in 2018 would look like a change in the wind.
+- AORC takes in airports' readings, so its error at an airport left out of my training is flattered. City air monitors
+  are the fairer test, because as far as I can tell AORC does not take them in.
+- Sixteen airports correct each hour. With eight, the error was within 0.4 percent of that.
+- Direction at the place is the source's own. Neither the airports of the hour nor a layer like the one for speed brought
+  it closer to the readings at stations left out. In winds of 10 mph or more, that layer made ERA5's direction worse by
+  0.5 to 0.7 degrees.
+
 ## Where NBM is used instead
 
 `predict` can fall back to a calibrated National Blend of Models (NBM), NOAA's own blend, in lead bands where the model

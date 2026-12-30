@@ -307,6 +307,10 @@ def fit(variable: str, lessons: Lessons, batch: Batch, y: np.ndarray, where: np.
         trait: np.ndarray, network: np.ndarray, block: np.ndarray, log=lambda *_: None) -> Local:
     """``block`` numbers clusters of places. The leftover deviation is chosen on places whose cluster was left out."""
     kept = lessons.kept
+    broken = kept[~np.isfinite(np.column_stack([lessons.value, lessons.noise])).all(1)]
+    if len(broken):
+        # One of them would turn every coefficient of the surface into NaN.
+        raise ValueError(f"The {variable} readings at {len(broken)} places gave no finite difference. The first is place {broken[0]}.")
     log(f"{variable}: {len(kept)} places with readings")
     made = lessons.surface(np.arange(len(kept)), sites, trait, network)
     for k, held in enumerate(made.shares):

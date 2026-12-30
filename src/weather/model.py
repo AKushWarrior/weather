@@ -259,12 +259,7 @@ class WeatherModel:
         ``parallel`` is the number of runs read at a time.
         """
         asks = asks if isinstance(asks, pl.DataFrame) else pl.DataFrame(asks)
-        lacks = {"location", "target_time"} - set(asks.columns)
-        if lacks:
-            raise ValueError(f"asks needs a column named {min(lacks)}")
-        place = asks["location"].to_numpy()
-        if len(place) and (place.dtype.kind not in "iu" or place.min() < 0 or place.max() >= len(self.points)):
-            raise ValueError(f"location must be a whole number from 0 to {len(self.points) - 1}, the position of a location in the model")
+        place = self._places(asks, "target_time")
         target = _times(asks["target_time"].to_list())
         present = live.now()
         issue = _times(asks["issue_time"].to_list()) if "issue_time" in asks.columns else [present] * len(target)
@@ -303,16 +298,71 @@ class WeatherModel:
         return out.join(pl.concat(parts), on="_row", how="left", maintain_order="left").drop("_row")
 
     def history(self, start: datetime, end: datetime) -> pl.DataFrame:
-        """Past conditions at each location for every hour from ``start`` through ``end``, in UTC.
+        """The weather that came at each location, for every hour from ``start`` through ``end``, back to 1979. For what was
+        forecast, call ``forecast_historical``.
 
-        Temperature is in degrees Fahrenheit, wind speed in mph, and precipitation in inches over the hour before. They
-        come from NOAA's 1 km analysis, corrected to the stations nearby. A year at one location reads about 200 MB.
-        Precipitation is missing in years the analysis does not cover yet.
+        Times are in UTC, temperature in degrees Fahrenheit, wind in mph, and precipitation in inches over the hour before.
+        As in a forecast, ``wind_speed`` and ``wind_direction`` are the wind at the location itself, and ``open_wind_speed``
+        and ``open_wind_direction`` the wind an airport there would measure. The parts toward the east and the north are
+        shorter together than the speed, by more where the direction is less sure.
+
+        The open wind is made the same way in every year, so it suits a comparison across years. The rest changes its
+        source, which ``temperature_from``, ``wind_from``, and ``open_wind_from`` name. ``history`` in the package
+        describes the sources, and ``docs/results.md`` their errors at stations left out.
+
+        A year takes about 1.5 GB of transfer, however many locations there are, and each location adds about 0.2 GB.
         """
-        out = history.history(Sites.of(self.points), self.pooled.table, self.pooled.messenger.kriging, _utc(start), _utc(end))
-        shift = pl.Series(self.correction.shift).gather(out["location"])
-        ratio = pl.Series(self.correction.ratio).gather(out["location"])
-        return out.with_columns(pl.col("temperature") + shift, pl.col("wind_speed") * ratio)
+        first, last = _utc(start), _utc(end)
+        if last < first:
+            raise ValueError(f"the end ({end}) is before the start ({start})")
+        first = first.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1) * (first.minute + first.second + first.microsecond > 0)
+        hours = np.arange(cases.hours_since(first), cases.hours_since(last) + 1)
+        return history.to_frame(self._past(hours), hours)
+
+    def history_batch(self, asks) -> pl.DataFrame:
+        """``history`` for many combinations of location and hour, each file read once.
+
+        ``asks`` is a table with a row for each: ``location``, the position of a location in the model, and ``time``, a whole
+        hour. What comes back is ``asks`` with the columns of ``history``, row for row.
+        """
+        asks = asks if isinstance(asks, pl.DataFrame) else pl.DataFrame(asks)
+        place, times = self._places(asks, "time"), _times(asks["time"].to_list())
+        if any(t.minute or t.second or t.microsecond for t in times):
+            raise ValueError("time must be a whole hour")
+        hours, row = np.unique([cases.hours_since(t) for t in times], return_inverse=True)
+        out = asks.with_columns(time=pl.Series(times, dtype=pl.Datetime("us")))
+        if not len(hours):
+            return out
+        wanted = np.zeros((len(hours), len(self.points)), bool)
+        wanted[row, place] = True
+        found = history.to_frame(self._past(hours, wanted), hours)[row * len(self.points) + place]
+        return out.hstack(found.drop("location", "time"))
+
+    def _past(self, hours: np.ndarray, wanted: np.ndarray | None = None) -> dict[str, np.ndarray]:
+        from .pool import past_weather
+
+        if len(hours) and cases.EPOCH + timedelta(hours=int(hours[0])) < history.FIRST:
+            raise ValueError(f"the record begins on {history.FIRST:%B %-d, %Y}")
+        if len(hours) and cases.EPOCH + timedelta(hours=int(hours[-1])) > live.now():
+            raise ValueError("history ends at the present. For a time to come, call predict")
+        sites = Sites.of(self.points)
+        # What the caller's features add to a place's difference in the forecasts holds for its past as well.
+        nudge = {v: np.where(self.index[:, None] >= 0, 0.0, c - self.pooled.local[v].surface.at(sites, self.trait))
+                 for v, c in self.apart.items()}
+        out = history.reconstruct(past_weather(self.config), self.pooled.table, sites, self.trait, self.index, nudge, hours, wanted)
+        out["t"] += self.correction.shift
+        for name in ("wind", "vector"):
+            out[name] *= self.correction.ratio
+        return out
+
+    def _places(self, asks: pl.DataFrame, when: str) -> np.ndarray:
+        lacks = {"location", when} - set(asks.columns)
+        if lacks:
+            raise ValueError(f"asks needs a column named {min(lacks)}")
+        place = asks["location"].to_numpy()
+        if len(place) and (place.dtype.kind not in "iu" or place.min() < 0 or place.max() >= len(self.points)):
+            raise ValueError(f"location must be a whole number from 0 to {len(self.points) - 1}, the position of a location in the model")
+        return place
 
     # Which model serves an issue time ------------------------------------------------------------------------------
 

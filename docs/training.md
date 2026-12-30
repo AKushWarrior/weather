@@ -6,6 +6,9 @@ settings, its training years, or its stations, build the training store and fit 
 The jobs run on [Modal](https://modal.com), next to the archives in `us-east-1`. They read about 3 TB, mostly GEFS
 fields, and write a store to a Modal volume named `weather-store`.
 
+A test year runs from July through June and is named by the year it starts in, so 2021 stands for July 2021 to
+June 2022.
+
 ## Build the store
 
 A piece that exists is skipped, so you can run any of these commands again to fill what failed.
@@ -35,38 +38,82 @@ A piece that exists is skipped, so you can run any of these commands again to fi
    modal run --detach jobs/extract.py::places --which cities
    ```
 
-5. Turn the store into training cases:
+5. Measure how the ground bends the wind:
+
+   ```bash
+   modal run --detach jobs/extract.py::bend
+   ```
+
+6. Turn the store into training cases, and then into the cases of wind direction:
 
    ```bash
    modal run --detach jobs/train.py::cases
+   modal run --detach jobs/train.py::directions
+   ```
+
+7. Read the analyses of past weather at a sample of hours. The first two commands read AORC, and the third reads ERA5 and
+   the first hours of GEFS runs at the same hours:
+
+   ```bash
+   modal run --detach jobs/extract.py::analysis
+   modal run --detach jobs/extract.py::analysis --early
+   modal run --detach jobs/extract.py::guesses
    ```
 
 ## Score the stages
 
-These commands train the model on the seasons before each one named, and score it there. A season is named by the year
-it starts in July.
+These commands train the model on what came before each test year, and score it there.
 
 ```bash
-modal run --detach jobs/train.py::score --name dev --seasons 2021,2022,2023
+modal run --detach jobs/train.py::score --name dev --seasons 2021,2022,2023 --variables t,wind,wet,direction
 modal run --detach jobs/train.py::local --name dev --seasons 2021,2022,2023
+modal run --detach jobs/train.py::local_directions --name dev --seasons 2021,2022,2023
 ```
 
-Make every choice on these seasons. Then score the final two once, under another name:
+Make every choice on these years. Then score the final two once, by running the same three commands with `--name final`
+and `--seasons 2024,2025`.
+
+This command scores the corrections of past weather on the same development years:
 
 ```bash
-modal run --detach jobs/train.py::score --name final --seasons 2024,2025
-modal run --detach jobs/train.py::local --name final --seasons 2024,2025
+modal run --detach jobs/train.py::history --name history
 ```
 
 ## Write the files callers download
 
-This command makes the relief map, trains on every season, attaches the local layer, applies the choices from the
-development seasons, and adds the scores from the final ones. It writes `atlas-1.npz` and `pooled-1.npz` to the
-`release` folder of the volume.
+1. Fit the corrections of past weather on every year:
 
-```bash
-modal run --detach jobs/train.py::release --development dev --final final
-```
+   ```bash
+   modal run --detach jobs/train.py::history --name history --whole
+   ```
+
+2. Fit the models that serve issue times before July 2021:
+
+   ```bash
+   modal run --detach jobs/train.py::editions --name editions
+   ```
+
+3. Make the relief map, train on every year, attach the local layer, apply the choices from the development years, and add
+   the scores from the final ones:
+
+   ```bash
+   modal run --detach jobs/train.py::release --development dev --final final --history history
+   ```
+
+4. Write the models for forecasts from past dates, which take their stages from the previous step:
+
+   ```bash
+   modal run --detach jobs/train.py::pasts --development dev --final final --editions editions
+   ```
+
+The files go to the `release` folder of the volume:
+
+| File | Holds | Read by |
+|---|---|---|
+| `pooled-1.npz` | The shared model and its scores | `train_weather_model` |
+| `atlas-1.npz` | The relief map | `train_weather_model` |
+| `past-1999-1.npz` and 12 more | The models for past issue times | `forecast_historical` |
+| `history-1.npz` | The corrections of past weather | `history` |
 
 To use a store on your own disk, copy the volume and pass its folder:
 
@@ -77,4 +124,4 @@ model = train_weather_model(locations, config=TrainConfig(store="/path/to/store"
 ```
 
 The first call with a new setting trains the shared model, which needs about 64 GB of memory. The fit is kept in the
-`models` folder of the store and read back after that.
+`models` folder of the store and read back after that. Put the other files in the same folder.

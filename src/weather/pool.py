@@ -11,12 +11,13 @@ import hashlib
 import json
 import os
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 
-from . import files, learn, live, net, urma, validate
+from . import files, learn, live, net, past, urma, validate
 from .cases import BAND_NAMES, hours_since, read_bulletins, read_vanes
 from .config import TrainConfig
 from .place import Sites
@@ -27,6 +28,7 @@ RELEASE = "https://github.com/AKushWarrior/weather/releases/download/store-1"
 FITTED = "pooled-1.npz"
 #: ``urma.relief`` and ``urma.solve_bend``, packed.
 RELIEF = "atlas-1.npz"
+PAST_WEATHER = "history-1.npz"
 #: The test years on which stages are chosen, and the two that were read once, after every choice was made. Each is forecast by
 #: a model trained on the years before it. A test year, which the code calls a season, runs from July through June.
 DEVELOPMENT, FINAL = (2021, 2022, 2023), (2024, 2025)
@@ -78,6 +80,21 @@ def past_model(config: TrainConfig, first: int) -> learn.Pooled:
     path = net.cache_dir() / name
     if not path.exists():
         _fetch(name, path)
+    return files.load(path)
+
+
+def past_weather(config: TrainConfig) -> dict[str, past.Past]:
+    """The corrections of past weather, by analysis."""
+    path = (Path(config.store) / "models" if config.store else net.cache_dir()) / PAST_WEATHER
+    if not path.exists():
+        if config.store is not None:
+            raise FileNotFoundError(f"{path} is missing. jobs/train.py::release writes it.")
+        _fetch(PAST_WEATHER, path)
+    return _read(path)
+
+
+@lru_cache(maxsize=1)
+def _read(path: Path) -> dict[str, past.Past]:
     return files.load(path)
 
 
@@ -146,9 +163,10 @@ def attach_carriers(pooled: learn.Pooled, root: Path) -> None:
 
 
 def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], away: dict[str, pl.DataFrame], root: Path,
-           ) -> tuple[learn.Pooled, Report]:
+           past_sums: pl.DataFrame | None = None) -> tuple[learn.Pooled, Report]:
     """Attach the stages and the scores to a fitted model. ``sums`` holds those of the development and final seasons, and
-    ``away`` the same for the local layer. Every choice is made on the first and reported on the second."""
+    ``away`` the same for the local layer. Every choice is made on the first and reported on the second. ``past_sums`` holds
+    the sums of ``validate.learn_past``."""
     attach_carriers(pooled, root)
     if not sums:
         return pooled, Report(pl.DataFrame(), pl.DataFrame(), notes=["The model was not scored."])
@@ -183,4 +201,9 @@ def finish(pooled: learn.Pooled, sums: dict[str, pl.DataFrame], away: dict[str, 
     named = lambda table: table.with_columns(pl.col("variable").replace(NAMES)) if table.height else table
     if places.height:
         places = places.with_columns(pl.col("kind").replace(KINDS))
-    return pooled, Report(named(validate.summary(final)), named(validate.comparisons(final)), notes=notes, places=named(places))
+    past_errors = pl.DataFrame()
+    if past_sums is not None:
+        past_errors = named(validate.past_errors(past_sums).filter(pl.col("group") == "unseen")).select(
+            "variable", "source", pl.col("kind").replace(KINDS), "stations", "miss", "analysis_miss")
+    return pooled, Report(named(validate.summary(final)), named(validate.comparisons(final)), notes=notes, places=named(places),
+                          past=past_errors)

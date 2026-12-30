@@ -9,8 +9,12 @@ call `train_weather_model`.
 
 ## What is forecast
 
-A window lasts three hours and can start at any hour. For each window the model gives the mean temperature, the mean
-wind speed 10 m above the ground, and the probability that at least 0.01 inch of precipitation falls.
+A window lasts three hours and can start at any hour. For each window the model gives four things:
+
+- The mean temperature
+- The mean wind speed 10 m above the ground
+- The direction the wind comes from
+- The total precipitation: the chance that at least 0.01 inch falls, and the distribution of the amount if it does
 
 A GEFS run counts as available 7 hours after it starts, because that is about how long NOAA takes to publish it. A
 window can start from 7 to 381 hours after the run does, which is about 1 hour to 15 days after you ask.
@@ -32,6 +36,38 @@ neighbors. Your points are nearly always in that position.
 NOAA revises NBM about once a year, and a revision can shift its wind by 2 to 4 mph overnight. The model compares NBM
 with GEFS across all stations in each run. When the two stand further apart than weather makes them, the extra
 difference is removed before the model reads NBM.
+
+## Wind direction
+
+A direction has no top or bottom, so it has a model of its own, built in the same four stages. It works on the wind as a
+vector. Its forecast is a distribution around the circle: a most likely direction and how tightly the chance gathers
+around it.
+
+The parent weighs the wind vectors of GEFS, NBM, and the climate. It then turns them the way the ground does. That turn
+comes from NOAA's 2.5 km analysis, which shows how each valley and shore bends the wind that blows over the country
+around it. Trees then correct the direction and its spread from the state of the air and the ground.
+
+The distribution is for the wind when it has a direction. Stations report none when the air is calm.
+
+## Forecasts from past dates
+
+A model that has learned from the years after a forecast knows more than anyone did then. `forecast_historical` therefore
+picks a version that learned only from earlier years, with a gap of 16 days so that no outcome is shared. There are
+13 such versions, and this table says what taught the one that serves each issue time.
+
+| Forecast issued | Learned from |
+|---|---|
+| 1999 and before | Later years: 2000 to 2019 |
+| 2000 to June 2005 | Later years: July 2005 to June 2019 |
+| July 2005 to June 2021 | The years before, refitted every three years |
+| Since July 2021 | The years before, refitted every year |
+
+The first two rows are exceptions. NOAA's reforecast starts in 2000, so nothing comes before it to learn from, and
+`weights_saw_later` is true for those forecasts. The scores of these versions are in the [results](results.md).
+
+Two things about the past differ from a forecast today. Before September 2020 the runs come from a reforecast with five
+members, which NOAA made afterward with the model of 2020. And NBM enters only from July 2021, because its archive is
+short.
 
 ## The local layer
 
@@ -67,7 +103,7 @@ The layer trains on the first three days of each forecast and is applied at ever
 Each change is judged on small blocks of training places that were left out. It is kept only when its gain is more than
 1.64 standard errors.
 
-Expect the national layer to stand. I tried six unlike sets of points in two seasons, and no set's ground differed
+Expect the national layer to stand. I tried six unlike sets of points in two test years, and no set's ground differed
 enough to change it. What makes a forecast local is the layer reading your points' own ground and the stations around
 them. The `tuning` table in the report has the error before and after for your set.
 
@@ -89,3 +125,30 @@ Expect little from a feature that has no readings behind it, because the layer a
 hid height from the national layer and gave it back as a feature. It was found on mountain and coastal sets, and it cut
 the layer's temperature error at coastal places it had not seen from 1.81 to 1.80 °F. A feature of pure noise got zero
 weight in all six trials.
+
+## Past weather
+
+`history` is a separate product with the same local layer. It joins four sources, because none is the best everywhere:
+
+| What | Years | Source |
+|---|---|---|
+| Open wind (speed and direction) | All | ERA5, corrected to the airports of that hour |
+| Temperature at the place | Through 2015 | ERA5, corrected to the airports and then to the place |
+| | Since 2016 | NOAA's 1 km analysis (AORC), corrected to the place |
+| Wind at the place | Through 2017 | ERA5, corrected to the airports and then to the place |
+| | Since 2018 | AORC, corrected to the place |
+| Precipitation | All | AORC, as published |
+
+AORC changes its own source over the years. Its hourly wind is no better than a coarse analysis before 2018, and it then
+begins to take in the readings of most airports. ERA5 is one system from 1979 on. The open wind uses ERA5 in every year,
+because a change of source inside a record looks like a change in the weather.
+
+ERA5 describes cells 28 km wide, so two corrections come first. Each airport's usual difference from ERA5, by hour,
+season, and strength of wind, is carried to the point by kriging. Then the differences that remain in the hour itself
+are carried from the 16 nearest airports that reported.
+
+ERA5 and AORC run months behind. The most recent hours use the first hours of GEFS runs in place of ERA5, corrected in
+the same two steps, and URMA's hourly precipitation. The columns `temperature_from`, `wind_from`, and `open_wind_from`
+name the source of each row.
+
+A location within 1 km of a station returns that station's own readings wherever it has them.

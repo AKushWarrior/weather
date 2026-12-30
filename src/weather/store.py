@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import airquality, gefs, history, mesonet, nbm, net, stations, terrain, urma
+from . import airquality, aorc, gefs, mesonet, nbm, net, stations, terrain, urma
 from .grid import Sampler
 from .place import Sites
 
@@ -341,7 +341,7 @@ def analysis_parts() -> list[tuple[int, int, list[int]]]:
     counted from the start of the year."""
     out: dict[tuple[int, int], list[int]] = {}
     for hour in local_hours():
-        if hour.year <= max(history.years()):
+        if hour.year <= max(aorc.years()):
             h = int((hour - datetime(hour.year, 1, 1)) / timedelta(hours=1))
             out.setdefault((hour.year, h // 144), []).append(h)
     return [(year, block, hours) for (year, block), hours in sorted(out.items())]
@@ -362,7 +362,25 @@ def write_analysis(root: str | Path, year: int, block: int, hours: list[int], fo
         return "kept"
     tables = [pl.read_parquet(Path(root) / f"{name}.parquet") for name in ("stations", *PLACE_SETS)]
     sites = Sites(*(np.concatenate([getattr(Sites.of(t), f) for t in tables]) for f in Sites.__dataclass_fields__))
-    values = history.analysis(year, np.array(hours), sites, ("t", "u", "v"), parallel=24)
+    values = aorc.analysis(year, np.array(hours), sites, ("t", "u", "v"), parallel=24)
     _save(path, hours=np.array([int((datetime(year, 1, 1) - datetime(1970, 1, 1)) / timedelta(hours=1)) + h for h in hours]),
           values=values, first=np.cumsum([0, *(t.height for t in tables)]))
+    return "written"
+
+
+def write_guess(root: str | Path, base: str, path: str) -> str:
+    """ERA5 or the first hours of GEFS runs at the hours and points of a file of the 1 km analysis, which ``path`` names under
+    ``root``. The later sample is ``analysis`` and the earlier one, which only ERA5 covers, ``early``."""
+    from . import era5
+
+    root, given = Path(root), Path(path)
+    out = root / ("era5" if base == "ERA5" else "first_hours") / (f"{given.parent.name}_{given.name}" if base == "ERA5" else given.name)
+    if out.exists():
+        return "kept"
+    with np.load(root / given) as held:
+        hours = held["hours"]
+    tables = [pl.read_parquet(root / f"{name}.parquet") for name in ("stations", *PLACE_SETS)]
+    latitude, longitude = (np.concatenate([t[c].to_numpy() for t in tables]) for c in ("latitude", "longitude"))
+    read = era5.fields if base == "ERA5" else gefs.first_hours
+    _save(out, hours=hours, values=read(hours, latitude, longitude))
     return "written"

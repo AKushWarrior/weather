@@ -10,8 +10,9 @@ coefficients at each grid cell, fitted over many hours and kept as one map, the 
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 
 import numpy as np
@@ -315,3 +316,23 @@ def bent(over: np.ndarray, middle: np.ndarray, longitude: np.ndarray, bend: np.n
 def bend_at(held: np.ndarray, latitude: np.ndarray, longitude: np.ndarray, grid: Lambert = GRID) -> np.ndarray:
     """``(points, BENDS, 2)``."""
     return grid.at(held, latitude, longitude).transpose(2, 0, 1)
+
+
+def rain(hours: np.ndarray, latitude: np.ndarray, longitude: np.ndarray, parallel: int = 12) -> np.ndarray:
+    """``(hours, points)`` of precipitation in mm over the hour that ends at each of ``hours`` since 1970, in the cell each
+    point lies in. An hour or a point that URMA lacks is NaN. An hour's file is about 1 MB."""
+    row, column = (np.rint(x).astype(int) for x in GRID.cell(latitude, longitude))
+    inside = (row >= 0) & (row < GRID.rows) & (column >= 0) & (column < GRID.columns)
+    row, column = np.clip(row, 0, GRID.rows - 1), np.clip(column, 0, GRID.columns - 1)
+
+    def read(hour: int) -> np.ndarray:
+        when = datetime(1970, 1, 1) + timedelta(hours=int(hour))
+        try:
+            body = net.get(f"{URL}/urma2p5.{when:%Y%m%d}/urma2p5.{when:%Y%m%d%H}.pcp_01h.wexp.grb2")
+        except net.NotFound:
+            return np.full(len(row), np.nan, np.float32)
+        value = decode_flat(body)[row, column]
+        return np.where(inside & (value < 900), value, np.nan)
+
+    with ThreadPoolExecutor(parallel) as pool:
+        return np.stack(list(pool.map(read, hours)))

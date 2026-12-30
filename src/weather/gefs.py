@@ -14,7 +14,7 @@ The speed of the mean vector is biased low at long leads, where members disagree
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache, partial
 
 import numpy as np
@@ -391,3 +391,39 @@ def operational(init: datetime, sampler: Sampler, steps=None, parallel: int = 12
     got["speed_sd"] = _speed_sd(got["u"], got["v"], got["u_sd"], got["v_sd"], got["speed"])
     got["rain"] = _buckets(got["total"])
     return _assemble(**{c: got[c] for c in NAMES})
+
+
+def first_hours(hours: np.ndarray, latitude: np.ndarray, longitude: np.ndarray, newest: datetime | None = None,
+                parallel: int = 12) -> np.ndarray:
+    """``(hours, 3, points)`` at ``hours`` since 1970: the ensemble mean of temperature in degrees Celsius and of the wind
+    eastward and northward in m/s, from the newest run at least 3 hours old by then. ``newest`` is the last run there is.
+    An hour before the operational runs, or whose run NOAA has lost, is NaN.
+
+    A run's first hours are close to an analysis of the weather, and they are out the same day.
+    """
+    sampler, out = Sampler(latitude, longitude), np.full((len(hours), 3, len(latitude)), np.nan, np.float32)
+    plan = []
+    for hour in hours:
+        when = datetime(1970, 1, 1) + timedelta(hours=int(hour))
+        run = when - timedelta(hours=3)
+        run = min(run.replace(hour=run.hour // 6 * 6), newest or run)
+        lead = int((when - run) / timedelta(hours=1))
+        plan.append((run, lead // 3 * 3, -(-lead // 3) * 3, lead % 3 / 3))
+    asks = sorted({(run, step) for run, low, high, _ in plan for step in (low, high) if run >= OPERATIONAL_START})
+
+    def read(ask: tuple[datetime, int]) -> np.ndarray | None:
+        url = operational_url(*ask, "geavg")
+        try:
+            ranges = net.spans(net.get(url + ".idx").decode(), [_T, _U, _V])
+            t, u, v = (sampler.at(decode(net.get(url, span))) for span in ranges)
+        except net.NotFound:
+            return None
+        return np.stack([t - 273.15, u, v])
+
+    with ThreadPoolExecutor(parallel) as pool:
+        held = dict(zip(asks, pool.map(read, asks)))
+    for i, (run, low, high, share) in enumerate(plan):
+        a, b = held.get((run, low)), held.get((run, high))
+        if a is not None and b is not None:
+            out[i] = (1 - share) * a + share * b
+    return out

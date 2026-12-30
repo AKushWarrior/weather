@@ -18,7 +18,7 @@ from . import amount, cases, direction, dist, drift, learn, local, past, store, 
 from .cases import BAND_NAMES, usable
 from .config import TrainConfig
 from .learn import AWAY, OWN, Batch, Network
-from .place import Kriging, Sites
+from .place import Sites
 from .store import PLACE_LEAD
 
 SEASON_START = 7  # A season runs from July 1, which keeps each winter whole.
@@ -717,119 +717,105 @@ def local_direction_experiment(root: str | Path, fitted: direction.Compass, conf
     return made, pl.concat(out).join(describe.with_columns(pl.col("place").cast(out[0]["place"].dtype)), on="place"), studied
 
 
-def history_experiment(root: str | Path, config: TrainConfig, test: tuple[int, int], log=print) -> tuple[dict, pl.DataFrame]:
-    """Correct the 1 km analysis as learned before July 1 of the first test year, and compare it with readings through June
-    of the year after the last, at stations left out. Airports in the hidden clusters, and the places nearest them, are
-    unseen: none of their readings enters."""
+def _hours_of(root: Path, base: str, folder: str, begin: float, end: float, gap: int, keep: np.ndarray, places: bool,
+              ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """The hours of a sample that lie before ``begin`` or from there to ``end``, less ``gap`` days ahead of ``begin``, and one
+    analysis at them, at the airports kept and then at every place."""
+    parts = sorted((root / folder).glob("*.npz"), key=lambda p: tuple(int(x) for x in p.stem.split("_")))
+
+    def read(path: Path) -> tuple[np.ndarray, np.ndarray] | None:
+        held = {"AORC": path, "ERA5": root / "era5" / f"{folder}_{path.name}", "GEFS": root / "first_hours" / path.name}[base]
+        with np.load(held) as part:
+            hours, values = part["hours"], part["values"][:, :3]
+        some = (hours < begin - 24 * gap) | ((hours >= begin) & (hours < end))
+        some &= np.isfinite(values[:, 0, : len(keep)]).any(1)
+        wide = np.concatenate([keep, np.full(values.shape[2] - len(keep), places)])
+        return hours[some], values[some][:, :, wide]
+
+    with ThreadPoolExecutor(16) as pool:
+        hours, values = (np.concatenate(p) for p in zip(*pool.map(read, parts)))
+    return hours, past.plain(values)
+
+
+def learn_past(root: str | Path, config: TrainConfig, base: str, test: int | None = None, log=print, nearest: int = past.NEAREST,
+               ) -> tuple[past.Past, pl.DataFrame | None]:
+    """Learn to correct one analysis: ``"ERA5"``, ``"AORC"``, or ``"GEFS"``.
+
+    With ``test``, only hours before July 1 of that year teach, and the result is compared with readings from then through
+    the next June. A fifth of the clusters of airports, and the places nearest them, are then unseen: none of their readings
+    enters. Every other airport is read as if it were not there.
+    """
     root = Path(root)
     every = pl.read_parquet(root / "stations.parquet")
     keep = usable(every)
     table = every.filter(pl.Series(keep))
     hidden, number = clusters(table, config.unseen, config.seed), cluster_numbers(table, config.seed)
+    hidden &= test is not None
     tables = [table.with_columns(network=pl.lit(local.AT_AIRPORTS)), *(pl.read_parquet(root / f"{s}.parquet") for s in store.PLACE_SETS)]
     both = pl.concat(tables, how="diagonal")
     sites, m = Sites.of(both), len(table)
     near = np.concatenate([np.arange(m), _nearest(sites[np.arange(m, len(both))], Sites.of(table))])
     unseen, block, network = hidden[near], number[near], np.array(both["network"].to_list(), dtype=object)
-    begin, end = season_start(test[0]), season_start(test[1] + 1)
-    parts = sorted((root / "analysis").glob("*.npz"), key=lambda p: tuple(int(x) for x in p.stem.split("_")))
-
-    def read(path: Path) -> tuple[np.ndarray, np.ndarray]:
-        with np.load(path) as part:
-            some, values = part["hours"] < end, part["values"]
-            return part["hours"][some], values[some][:, :, np.concatenate([keep, np.ones(values.shape[2] - len(keep), bool)])]
-
-    with ThreadPoolExecutor(16) as pool:
-        hours, held = (np.concatenate(p) for p in zip(*pool.map(read, parts)))
-    guess = {"t": held[:, 0] * 1.8 + 32, "wind": np.hypot(held[:, 1], held[:, 2]) * cases.MPH,
-             "vector": past.vector_of(held[:, 1], held[:, 2], hours, sites.longitude, None)}
+    begin, end = (np.inf, np.inf) if test is None else (season_start(test), season_start(test + 1))
+    hours, guess = _hours_of(root, base, "analysis", begin, end, config.gap_days, keep, True)
     seen = _seen_at(root, hours, keep, tables[1:])
-    early, late = np.flatnonzero(hours < begin - 24 * config.gap_days), np.flatnonzero(hours >= begin)
-    log(f"history: {len(early)} hours to learn from and {len(late)} to score, at {m} airports and {len(both) - m} places")
-    everyone, open_ = np.arange(len(both)), np.flatnonzero(~hidden)
-    others = np.setdiff1d(everyone, open_)
+    early, late = np.flatnonzero(hours < begin), np.flatnonzero(hours >= begin)
+    log(f"{base}: {len(early)} hours to learn from and {len(late)} to score, at {m} airports and {len(both) - m} places")
     trait, _ = local.traits(both, _stands_out(root, sites))
-    names = np.array(local.KINDS)[local.kind_of(network)]
-    of = lambda held, v, rows, who: held[v][..., rows, :][..., who]
-    speed, rows, layers = guess["wind"], [], {}
+    airports, open_, said = None, np.flatnonzero(~hidden), guess
+    if base != "AORC":
+        learn = {v: guess[v][..., early, :][..., open_] for v in past.VARIABLES}
+        came, when = {v: seen[v][..., early, :][..., open_] for v in past.VARIABLES}, hours[early]
+        if base == "ERA5":
+            when_first, first = _hours_of(root, base, "early", np.inf, np.inf, 0, keep, False)
+            seen_first = _seen_at(root, when_first, keep, [])
+            learn, came = ({v: np.concatenate([a[v][..., open_], b[v]], axis=-2) for v in past.VARIABLES}
+                           for a, b in ((first, learn), (seen_first, came)))
+            when = np.concatenate([when_first, when])
+        airports = past.Airports.fit(sites[open_], learn, came, when, log)
+        others = np.setdiff1d(np.arange(len(both)), open_)
+        said = {}
+        for v in past.VARIABLES:
+            given = guess[v][..., open_], guess["wind"][:, open_], seen[v][..., open_]
+            said[v] = np.empty_like(guess[v], dtype=np.float32)
+            said[v][..., open_] = airports.as_if_absent(v, sites[open_], *given, hours, nearest)
+            said[v][..., others] = airports.at(v, sites[others], guess[v][..., others], guess["wind"][:, others], hours,
+                                               np.arange(len(open_)), *given, nearest=nearest)
+        log(f"{base}: airports carried")
+    made = past.Past.fit(airports, sites, trait, network, block, {v: x[..., early, :] for v, x in said.items()},
+                         guess["vector"][..., early, :], {v: np.where(unseen, np.nan, x[..., early, :]) for v, x in seen.items()}, hours[early], log)
+    if test is None:
+        return made, None
 
-    def add(v: str, name: str, said: np.ndarray) -> None:
+    names, rows = np.array(local.KINDS)[local.kind_of(network)], []
+
+    def add(v: str, name: str, value: np.ndarray) -> None:
         y = seen[v][..., late, :]
         if v == "vector":
-            miss = np.degrees(np.abs((np.arctan2(said[0], said[1]) - np.arctan2(y[0], y[1]) + np.pi) % (2 * np.pi) - np.pi))
-            lean, there = miss * 0, np.isfinite(miss) & (np.hypot(*y) > 0)
+            miss = np.degrees(np.abs((np.arctan2(value[0], value[1]) - np.arctan2(y[0], y[1]) + np.pi) % (2 * np.pi) - np.pi))
+            lean, there, windy = np.hypot(*(value - y)) ** 2, np.isfinite(miss) & (np.hypot(*y) > 0), np.hypot(*y) >= WINDY
         else:
-            lean = said - y
+            lean, windy = value - y, np.zeros(y.shape, bool)
             miss, there = np.abs(lean), np.isfinite(lean)
         at, who = np.nonzero(there)
-        windy = (np.hypot(*y) >= WINDY)[there] if v == "vector" else np.zeros(len(at), bool)
         rows.append(pl.DataFrame({"week": hours[late][at] // 168, "place": who, "score": miss[there].astype(float),
-                                  "lean": lean[there].astype(float), "windy": windy})
+                                  "lean": lean[there].astype(float), "windy": windy[there]})
                     .group_by("week", "place", "windy").agg(pl.len().alias("n"), pl.col("score", "lean").sum())
                     .with_columns(method=pl.lit(name), variable=pl.lit(v)))
 
-    def hourly(v: str, said: np.ndarray) -> np.ndarray:
-        """What the open airports still differ by in the hour, carried to everyone, and to each of them from the rest."""
-        left = seen[v][..., open_] - said[..., open_]
-        some = np.random.default_rng(0).choice(early, min(len(early), 150), replace=False)
-        block = np.concatenate(list(left[:, some])) if v == "vector" else left[some]
-        whole = np.flatnonzero(np.isfinite(block).mean(0) > 0.9)
-        kernel = Kriging.fit(sites[open_[whole]], np.nan_to_num(block[:, whole].T), order=0, most=700)
-        log(f"{v}: the hour's difference reaches {kernel.reach:.0f} km with {kernel.own:.2f} its own")
-        out = said[..., late, :].copy()
-        out[..., others] += past.carry_hours(left[..., late, :], kernel, sites[open_], sites[others])
-        out[..., open_] += past.without_own(left[..., late, :], kernel, sites[open_])
-        return out
-
+    last, speed = {v: x[..., late, :] for v, x in said.items()}, said["wind"][late]
+    for v in past.VARIABLES:
+        add(v, "analysis", guess[v][..., late, :])
+        if airports is not None:
+            add(v, "airports", last[v])
     for v in local.VARIABLES:
-        y, where = seen[v][early], guess[v][early]
-        batch = past.grid_of(hours[early], speed[early])
-        good = np.flatnonzero((np.isfinite(y) & np.isfinite(where)).ravel() & ~unseen[batch.point])
-        some = batch[good]
-        scale = np.full(len(good), float(np.nanstd((y - where).ravel()[good])))
-        given = (some, y.ravel()[good].astype(float), where.ravel()[good].astype(float), scale)
-        layers[v] = local.fit(v, local.Lessons.of(v, *given, sites.longitude), *given, sites, trait, network, block, log)
-        surface = layers[v].surface
-        place = surface.at(sites, trait, network == local.AT_AIRPORTS)
-        said = past.usual(v, guess[v], hours, speed, sites.longitude, place)
-        add(v, "analysis", guess[v][late])
-        add(v, "local", said[late])
-        add(v, "habit", past.usual(v, guess[v][late], hours[late], speed[late], sites.longitude, place + surface.habits(network)))
-        add(v, "local_hour", hourly(v, said))
-    v = "vector"
-    add(v, "analysis", guess[v][:, late])
-    for name, some in (("airports", open_), ("everywhere", np.flatnonzero(~unseen))):
-        who, value, noise = past.lessons(v, of(guess, v, early, some), of(seen, v, early, some), hours[early], speed[early][:, some],
-                                         sites.longitude[some])
-        kernel = Kriging.fit(sites[some[who]], value, noise, order=1, sized=True)
-        log(f"{v} {name}: {len(who)} stations, reach {kernel.reach:.0f} km with {kernel.own:.2f} its own")
-        spot = np.full(len(both), -1)
-        spot[some[who]] = np.arange(len(who))
-        full = np.empty((len(both), value.shape[1]))
-        full[spot < 0] = kernel.weights(sites[np.flatnonzero(spot < 0)])[0] @ kernel.values
-        full[some[who]] = kernel.leave_one_out()[0] @ kernel.values
-        said = past.usual(v, guess[v], hours, speed, sites.longitude, full)
-        add(v, name, said[:, late])
-        if name == "airports":
-            add(v, "airports_hour", hourly(v, said))
-    batch, flat = past.grid_of(hours, speed), guess[v].reshape(2, -1)
-    came = seen[v].reshape(2, -1)
-    calm = np.hypot(*came) > 0
-    learnt = np.flatnonzero(np.isfinite(came + flat).all(0) & calm & np.repeat(np.isin(np.arange(len(hours)), early), len(both))
-                            & ~unseen[batch.point])
-    batch.mode[:] = AWAY
-    truth = direction.unit(came[:, learnt].astype(float))
-    airport = np.flatnonzero(names[batch.point[learnt]] == "airport")
-    needle, _ = direction.of_analysis(flat[:, learnt[airport]].astype(float), None, truth[:, airport], np.ones(len(airport)))
-    _, eta = direction.of_analysis(flat[:, learnt].astype(float), needle)
-    layers["vector"] = needle, direction.Setting.fit(batch[learnt], eta, truth, sites, trait, block, log)
-    rows_late = np.flatnonzero(np.repeat(np.isin(np.arange(len(hours)), late), len(both)))
-    _, eta = direction.of_analysis(np.nan_to_num(flat[:, rows_late]).astype(float), needle)
-    layer = layers["vector"][1]
-    moved = layer.move(batch[rows_late], sites.longitude, layer.carry(sites), trait, eta)
-    add(v, "setting", np.where(np.isfinite(flat[:, rows_late]), moved, np.nan).reshape(2, len(late), -1))
-    describe = pl.DataFrame({"place": everyone, "kind": names, "group": np.where(unseen, "unseen", "seen")})
-    return layers, pl.concat(rows).join(describe, on="place")
+        coefficients = made.local[v].surface.at(sites, trait, network == local.AT_AIRPORTS)
+        value = made.place(v, last[v], speed, hours[late], sites.longitude, coefficients)
+        add(v, "place", value)
+        if v == "wind":
+            add("vector", "place", made.turned(guess["vector"][..., late, :]) * value)
+    describe = pl.DataFrame({"place": np.arange(len(both)), "kind": names, "group": np.where(unseen, "unseen", "seen")})
+    return made, pl.concat(rows).join(describe, on="place").with_columns(base=pl.lit(base), season=pl.lit(test))
 
 
 def _stands_out(root: Path, sites: Sites) -> np.ndarray:
@@ -986,6 +972,27 @@ def places(sums: pl.DataFrame) -> pl.DataFrame:
                      **{f"beyond_network{end}": beyond[k] for end, k in (("", "difference"), ("_low", "low"), ("_high", "high"))},
                      "inside": of["bare"][1]})
     return pl.DataFrame(rows).sort("variable", "group", maintain_order=True) if rows else pl.DataFrame()
+
+
+def past_errors(sums: pl.DataFrame) -> pl.DataFrame:
+    """How far corrected past weather is from the readings at stations of each kind, from the sums of ``learn_past``.
+
+    ``miss`` is the mean absolute error: degrees Fahrenheit, mph, or degrees of direction where the wind blew at 10 mph or
+    more. ``analysis_miss`` is the same for the analysis as published, and ``difference`` what the corrections changed.
+    ``open`` rows describe the wind over open ground, which only airports measure.
+    """
+    windy = sums.filter((pl.col("variable") != "vector") | pl.col("windy"))
+    asks = [(b, v, "place", g, k) for b, v, g, k in windy.select("base", "variable", "group", "kind").unique(maintain_order=True).rows()]
+    asks += [(b, v, "airports", g, k) for b, v, _, g, k in asks if v != "t" and k == "airport"]
+    rows = []
+    for base, variable, method, group, kind in asks:
+        part = windy.filter(pl.col("base") == base, pl.col("variable") == variable, pl.col("group") == group, pl.col("kind") == kind)
+        of = dict(part.group_by("method").agg(pl.col("score").sum() / pl.col("n").sum()).rows())
+        if method in of:
+            rows.append({"variable": ("open_" if method == "airports" else "") + {"vector": "direction"}.get(variable, variable),
+                         "source": base, "group": group, "kind": kind, "stations": part["place"].n_unique(), "miss": of[method],
+                         "analysis_miss": of["analysis"], **compare(part, method, "analysis")})
+    return pl.DataFrame(rows).sort("variable", "group", "kind", "source")
 
 
 def choose_local(sums: pl.DataFrame) -> tuple[str, ...]:

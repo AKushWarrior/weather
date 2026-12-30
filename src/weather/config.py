@@ -25,7 +25,7 @@ class TrainConfig:
     gap_days: int = 16
     #: The share of station clusters left out to test on stations the model never saw.
     unseen: float = 0.2
-    #: Score the model on later seasons and unseen stations before the final fit. Off, the report is empty.
+    #: Score the model on later years and unseen stations before the final fit. Off, the report is empty.
     validate: bool = True
     seed: int = 20
 
