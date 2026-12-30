@@ -311,7 +311,8 @@ class WeatherModel:
         describes the sources, and ``docs/results.md`` their errors at stations left out.
 
         ``gusts`` adds ``open_wind_gust``: the gust an airport there would report, or the mean wind in an hour when it would
-        report none.
+        report none. It also adds ``uncorrected_wind_gust``, the gust as its source gives it, and ``wind_gust_from``, which
+        names that source.
 
         A year takes about 1.5 GB of transfer, however many locations there are, and each location adds about 0.2 GB. Gusts
         take another 16 GB.

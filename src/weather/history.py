@@ -85,13 +85,13 @@ def reconstruct(learned: dict[str, Past], table: pl.DataFrame, sites: Sites, tra
 
     ``learned`` holds ``Past`` by analysis, ``index`` the station each point is at, or -1, and ``nudge`` what the caller's
     features add to the coefficients of each place. ``wanted``, ``(hours, points)``, limits what is read. ``gusts`` adds
-    ``open_gust``, for which ERA5's files are large.
+    ``open_gust`` and ``raw_gust``, for which ERA5's files are large.
     """
     hours, n = np.asarray(hours), len(sites)
     wanted = np.ones((len(hours), n), bool) if wanted is None else wanted
-    out = {v: np.full((len(hours), n), np.nan, np.float32) for v in ("t", "wind", "open", "rain") + (("open_gust",) if gusts else ())}
+    out = {v: np.full((len(hours), n), np.nan, np.float32) for v in ("t", "wind", "open", "rain") + (("open_gust", "raw_gust") if gusts else ())}
     out |= {v: np.full((2, len(hours), n), np.nan, np.float32) for v in ("vector", "open_vector")}
-    out |= {f"{v}_from": np.full(len(hours), "", dtype=object) for v in ("t", "wind", "open")}
+    out |= {f"{v}_from": np.full(len(hours), "", dtype=object) for v in ("t", "wind", "open") + (("raw_gust",) if gusts else ())}
     for (year, coarse), rows in _groups(hours).items():
         points = np.flatnonzero(wanted[rows].any(0))
         if not len(points):
@@ -134,10 +134,12 @@ def _one(learned: dict[str, Past], coarse: str, year: int, table: pl.DataFrame, 
     fine = year in aorc.years()
     out = {"open": said["wind"], "open_vector": said["vector"], "open_from": coarse}
     if gusts:
-        lost = ~np.isfinite(guess["gust"]).any(1)
+        raw, lost = guess["gust"][:, :n], ~np.isfinite(guess["gust"]).any(1)
         if coarse == "ERA5" and lost.any():
             # The archive adds a month's gust after its wind. GEFS stands in until then.
-            said["gust"][lost] = _open(learned["GEFS"], "GEFS", table, sites, index, hours[lost], wanted[lost], True)[3]["gust"]
+            _, _, other, stand = _open(learned["GEFS"], "GEFS", table, sites, index, hours[lost], wanted[lost], True)
+            said["gust"][lost], raw[lost] = stand["gust"], other["gust"][:, :n]
+        out |= {"raw_gust": raw, "raw_gust_from": np.where(lost, "GEFS", coarse).astype(object)}
         # Each is corrected by itself, and a gust is no weaker than the wind.
         out["open_gust"] = np.maximum(said["gust"], said["wind"])
     if fine:
@@ -180,7 +182,8 @@ def to_frame(made: dict[str, np.ndarray], hours: np.ndarray) -> pl.DataFrame:
         out |= {f"{name}_speed": speed.ravel(), f"{name}_direction": turned.ravel(),
                 f"{name}_to_east": -vector[0].ravel(), f"{name}_to_north": -vector[1].ravel()}
     if "open_gust" in made:
-        out["open_wind_gust"] = made["open_gust"].ravel()
+        out |= {"open_wind_gust": made["open_gust"].ravel(), "uncorrected_wind_gust": made["raw_gust"].ravel()}
     out["precipitation"] = made["rain"].ravel()
-    out |= {f"{name}_from": np.repeat(made[f"{v}_from"].astype(str), n) for name, v in (("temperature", "t"), ("wind", "wind"), ("open_wind", "open"))}
+    names = (("temperature", "t"), ("wind", "wind"), ("open_wind", "open")) + ((("wind_gust", "raw_gust"),) if "raw_gust" in made else ())
+    out |= {f"{name}_from": np.repeat(made[f"{v}_from"].astype(str), n) for name, v in names}
     return pl.DataFrame(out).with_columns(pl.col(pl.Float32, pl.Float64).cast(pl.Float64).fill_nan(None))

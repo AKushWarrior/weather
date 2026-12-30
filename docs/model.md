@@ -156,6 +156,9 @@ enough, and most hours have none. The column therefore holds the gust an airport
 an hour when it would report none. ERA5 has a gust for every hour, and it is far too high for a quantity defined that
 way. The same two corrections bring it down. In the strongest hours the result still falls short of the reported gust,
 because an estimate made from stations around a point is smoother than a reading at it. ERA5's archive adds a month's
-gust after its wind, and the gust comes from GEFS until then.
+gust after its wind, and the gust comes from GEFS until then. The column `wind_gust_from` says which.
+
+The column `uncorrected_wind_gust` is the gust as that source gives it. It runs well above what airports report, and it
+holds more about how unsteady the air was in an hour without a reported gust. ERA5's and GEFS's are not on one scale.
 
 A location within 1 km of a station returns that station's own readings wherever it has them.

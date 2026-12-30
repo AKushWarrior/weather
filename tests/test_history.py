@@ -196,7 +196,9 @@ def test_each_year_comes_from_its_own_analysis(monkeypatch, year, sources):
     np.testing.assert_allclose(out["open"], 2 * mph, rtol=1e-4)
     # A gust is no weaker than the wind.
     np.testing.assert_allclose(out["open_gust"], np.array([[2, 5, 9]] * 2) * mph, rtol=1e-4)
-    assert history.to_frame(out, given[-1])["open_wind_gust"].null_count() == 0
+    frame = history.to_frame(out, given[-1])
+    assert frame["open_wind_gust"].null_count() == 0 and set(frame["wind_gust_from"]) == {"ERA5"}
+    np.testing.assert_allclose(frame["uncorrected_wind_gust"], np.array([1, 5, 9] * 2) * mph, rtol=1e-4)
     np.testing.assert_allclose(out["vector"][1], -wind, rtol=1e-4)
     np.testing.assert_allclose(out["rain"], 1.0, rtol=1e-4)
     assert (out["t_from"][0], out["wind_from"][0], out["open_from"][0]) == (*sources, "ERA5")
@@ -207,6 +209,8 @@ def test_each_year_comes_from_its_own_analysis(monkeypatch, year, sources):
     monkeypatch.setattr(history.gefs, "first_hours", lambda hours, latitude, longitude, newest: np.full((len(hours), 4, len(latitude)), 6.0))
     out = history.reconstruct({**given[0], "GEFS": Made}, *given[1:], gusts=True)
     np.testing.assert_allclose(out["open_gust"], np.array([[6] * 3, [7] * 3]) * mph, rtol=1e-4)
+    np.testing.assert_allclose(out["raw_gust"], out["open_gust"], rtol=1e-4)
+    assert out["raw_gust_from"].tolist() == ["GEFS", "ERA5"] and out["open_from"].tolist() == ["ERA5"] * 2
     np.testing.assert_allclose(out["open"], 2 * mph, rtol=1e-4)
 
 
