@@ -517,19 +517,22 @@ def add_local(root: str | Path, pooled: learn.Pooled, config: TrainConfig, share
 
 
 def places(sums: pl.DataFrame) -> pl.DataFrame:
-    """The local layer against the airport model at stations of each kind, from the sums of ``local_experiment``. Both
-    have the habit of the station's network added, so that the difference is what was learned about places."""
+    """The local layer against the airport model at stations of each kind, from the sums of ``local_experiment``.
+
+    ``difference`` compares what a caller gets with and without the layer. A station's reading holds its instrument as
+    well as its place, so ``beyond_network`` compares them again with the average of the station's network known to both.
+    """
     rows = []
     for (variable, group, kind), part in sums.group_by("variable", "group", "kind", maintain_order=True):
-        found = compare(part, "local", "habit")
+        found, beyond = compare(part, "bare", "pooled"), compare(part, "local", "habit")
         if found["weeks"] < 8:
             continue
-        mean = {(m, c): x for m, *held in part.group_by("method").agg(
-            pl.col("score").sum() / pl.col("n").sum(), pl.col("inside").sum() / pl.col("n").sum()).rows()
-            for c, x in zip(("score", "inside"), held)}
+        of = {m: held for m, *held in part.group_by("method").agg(
+            pl.col("score").sum() / pl.col("n").sum(), pl.col("inside").sum() / pl.col("n").sum()).rows()}
         rows.append({"variable": variable, "group": group, "kind": kind, "stations": part["place"].n_unique(),
-                     "without": mean["habit", "score"], "with_layer": mean["local", "score"], **found,
-                     "inside": mean["local", "inside"]})
+                     "without": of["pooled"][0], "with_layer": of["bare"][0], **found,
+                     **{f"beyond_network{end}": beyond[k] for end, k in (("", "difference"), ("_low", "low"), ("_high", "high"))},
+                     "inside": of["bare"][1]})
     return pl.DataFrame(rows).sort("variable", "group", maintain_order=True) if rows else pl.DataFrame()
 
 

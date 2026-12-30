@@ -72,6 +72,10 @@ class Forecast:
     ``wind_speed`` is the wind at the location, as its own ground, trees, and buildings leave it, 10 m up.
     ``open_wind_speed`` is the wind an airport there would measure, 10 m over open, level ground. Use the first for what
     people at the location feel, and the second as the input to a calculation that adds the surroundings itself.
+
+    A location within 1 km of a station takes that station's own record, and there the two winds are the same. Nearly all
+    of the stations are at airports. At one that is not, such as Central Park in New York, neither wind is that of open
+    ground.
     """
 
     issue_time: datetime
