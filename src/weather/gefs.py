@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 
 import numpy as np
 
@@ -237,6 +237,15 @@ _OLD_FIELDS = {"t": "tmp_2m", "u": "ugrd_10m", "v": "vgrd_10m", "q": "spfh_2m", 
 def _old_path(init: datetime, what: str, field: str, late: str) -> str:
     stamp = f"{init:%Y%m%d%H}"
     return f"Projects/Reforecast2/{init:%Y}/{init:%Y%m}/{stamp}/{what}/latlon/{field}_{stamp}_{what}{late}.grib2"
+
+
+@lru_cache(maxsize=4096)
+def holds_older(init: datetime) -> bool:
+    """Whether the archive holds a run. A few of its folders are empty."""
+    folder = _old_path(init, "mean", "", "").rsplit("/", 1)[0]
+    names = net.ftp_names(OLDER, folder)
+    return all(any(n.startswith(f"{field}_") and n.endswith(f"_mean{late}.grib2") for n in names)
+               for field in _OLD_FIELDS.values() for late in _OLD_STEPS)
 
 
 def _messages(body: bytes) -> list[bytes]:

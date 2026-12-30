@@ -57,6 +57,27 @@ def get(url: str, span: tuple[int, int | None] | None = None, headers: dict[str,
     raise OSError(f"{url} could not be read")
 
 
+_LISTINGS = threading.Semaphore(4)
+
+
+def ftp_names(host: str, folder: str) -> list[str]:
+    """The names of the files in a folder of an anonymous FTP server, with none for a folder that is not there."""
+    import ftplib
+
+    for attempt in range(4):
+        try:
+            with _LISTINGS, ftplib.FTP(host, timeout=60) as line:
+                line.login("anonymous", USER_AGENT)
+                return [name.rsplit("/", 1)[-1] for name in line.nlst(folder)]
+        except ftplib.error_perm:
+            return []
+        except (OSError, EOFError, ftplib.Error):
+            if attempt == 3:
+                raise
+            time.sleep(2.0**attempt)
+    raise OSError(f"ftp://{host}/{folder} could not be listed")
+
+
 def ftp(host: str, paths: Iterable[str], parallel: int = 4) -> list[bytes]:
     """Whole files from an anonymous FTP server, in the order asked, over ``parallel`` connections at most."""
     import ftplib

@@ -17,7 +17,7 @@ from .grid import Sampler, decode
 
 NWS = "https://api.weather.gov"
 #: How far back the NWS service holds readings. Older ones come from the GHCNh archive.
-_NWS_DAYS = 5
+NWS_DAYS = 5
 _REJECTED = ("X", "Q", "B")
 #: The first operational run of the model version that training covers.
 _FIRST = datetime(2020, 9, 24)
@@ -57,7 +57,7 @@ def newest_run(issue: datetime, last_step: int = int(gefs.STEPS[-1])) -> datetim
                              f"{_OLDER[0] + store.ISSUE_DELAY:%Y-%m-%d %H:%M}.")
         for days in range(5):
             run = midnight - timedelta(days=days)
-            if kind == "older" or _source(run) != kind or gefs.holds_reforecast(run):
+            if _source(run) != kind or (gefs.holds_older if kind == "older" else gefs.holds_reforecast)(run):
                 return run
         raise LookupError(f"NOAA holds no complete reforecast from the 5 days before {issue:%Y-%m-%d %H:%M} UTC")
     run = ready.replace(hour=ready.hour // 6 * 6, minute=0, second=0, microsecond=0)
@@ -142,7 +142,7 @@ def readings(table, which: np.ndarray, first: datetime, hours: int) -> np.ndarra
     rule of ``stations.hourly``.
     """
     out = np.full((hours, 3, len(table)), np.nan, dtype=np.float32)
-    if now() - first < timedelta(days=_NWS_DAYS):
+    if now() - first < timedelta(days=NWS_DAYS):
         ends = first + timedelta(hours=hours - 1, minutes=10)
         names = [table["icao"][int(i)] for i in which]
         with ThreadPoolExecutor(12) as pool:

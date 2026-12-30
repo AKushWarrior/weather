@@ -31,12 +31,14 @@ def test_no_model_was_taught_on_what_it_serves():
 
 def test_the_run_is_one_that_had_come_out(monkeypatch):
     monkeypatch.setattr(gefs, "holds_reforecast", lambda run: run != datetime(2019, 11, 4))
+    monkeypatch.setattr(gefs, "holds_older", lambda run: run != datetime(2020, 3, 12))
     monkeypatch.setattr(live.net, "get", lambda url: b"")
     # A run takes 7 hours to come out.
     assert live.newest_run(datetime(2010, 3, 5, 6)) == datetime(2010, 3, 4)
     assert live.newest_run(datetime(2010, 3, 5, 7)) == datetime(2010, 3, 5)
     assert live.newest_run(datetime(2019, 11, 4, 20)) == datetime(2019, 11, 3)
     assert live.newest_run(datetime(1999, 9, 12, 18)) == datetime(1999, 9, 12)
+    assert live.newest_run(datetime(2020, 3, 12, 18)) == datetime(2020, 3, 11)
     assert live.newest_run(datetime(2024, 3, 5, 14)) == datetime(2024, 3, 5, 6)
     with pytest.raises(ValueError, match="no archive"):
         live.newest_run(datetime(1984, 1, 1))
@@ -44,6 +46,7 @@ def test_the_run_is_one_that_had_come_out(monkeypatch):
 
 def test_every_run_had_come_out_at_its_issue_time(monkeypatch):
     monkeypatch.setattr(gefs, "holds_reforecast", lambda run: True)
+    monkeypatch.setattr(gefs, "holds_older", lambda run: True)
     monkeypatch.setattr(live.net, "get", lambda url: b"")
     for hours in np.random.default_rng(0).integers(0, 26 * 8766, 500):
         issue = datetime(2000, 1, 2) + timedelta(hours=int(hours))
