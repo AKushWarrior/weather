@@ -233,8 +233,10 @@ def local_direction(name: str, first: int, last: int, share: float, changes: dic
 
 
 @app.local_entrypoint()
-def local_directions(name: str, seasons: str = "2021,2022,2023", share: float = 1.0):
-    asks = [(name, int(y), int(y), share, {}) for y in seasons.split(",")]
+def local_directions(name: str, seasons: str = "2021,2022,2023", share: float = 1.0, changes: str = "{}"):
+    import json
+
+    asks = [(name, int(y), int(y), share, json.loads(changes)) for y in seasons.split(",")]
     for done in local_direction.starmap(asks, return_exceptions=True, order_outputs=False):
         print(done, flush=True)
 
