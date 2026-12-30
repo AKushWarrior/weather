@@ -110,8 +110,8 @@ def check_version(run: datetime, sampler: Sampler, trained: np.ndarray) -> None:
                            "weather trained on the new model.")
 
 
-def _from_nws(icao: str, start: datetime, end: datetime) -> list[tuple[datetime, int, float, float, float]]:
-    """``(time, rank, temperature, wind, direction)`` for each report, in degrees Celsius, m/s, and degrees."""
+def _from_nws(icao: str, start: datetime, end: datetime) -> list[tuple[datetime, int, float, float, float, float]]:
+    """``(time, rank, temperature, wind, direction, gust)`` for each report, in degrees Celsius, m/s, and degrees."""
     url = f"{NWS}/stations/{icao}/observations?start={start:%Y-%m-%dT%H:%M:%SZ}&end={end:%Y-%m-%dT%H:%M:%SZ}"
     try:
         body = json.loads(net.get(url, headers={"Accept": "application/geo+json"}))
@@ -129,19 +129,20 @@ def _from_nws(icao: str, start: datetime, end: datetime) -> list[tuple[datetime,
         at = datetime.fromisoformat(p["timestamp"]).astimezone(UTC).replace(tzinfo=None)
         raw = p.get("rawMessage") or ""
         rank = 0 if raw.startswith("METAR") else 2 if raw.startswith("SPECI") else 1
-        speed, turned = value("windSpeed", 1 / 3.6), value("windDirection", 1.0)
+        speed, turned, gust = value("windSpeed", 1 / 3.6), value("windDirection", 1.0), value("windGust", 1 / 3.6)
         # A calm wind is reported as coming from 0 degrees, and north as 360.
-        out.append((at, rank, value("temperature", 1.0), speed, turned if 0 < turned <= 360 else float("nan")))
+        out.append((at, rank, value("temperature", 1.0), speed, turned if 0 < turned <= 360 else float("nan"), gust if gust > speed else float("nan")))
     return out
 
 
 def readings(table, which: np.ndarray, first: datetime, hours: int) -> np.ndarray:
-    """``(hours, 3, stations)`` of temperature (degrees Fahrenheit), wind (mph), and direction at whole hours from ``first``.
+    """``(hours, 4, stations)`` of temperature (degrees Fahrenheit), wind (mph), direction, and gust (mph) at whole hours from
+    ``first``.
 
     Only the stations at the positions ``which`` are read, and the rest are missing. A report belongs to an hour by the
     rule of ``stations.hourly``.
     """
-    out = np.full((hours, 3, len(table)), np.nan, dtype=np.float32)
+    out = np.full((hours, 4, len(table)), np.nan, dtype=np.float32)
     if now() - first < timedelta(days=NWS_DAYS):
         ends = first + timedelta(hours=hours - 1, minutes=10)
         names = [table["icao"][int(i)] for i in which]
@@ -152,8 +153,8 @@ def readings(table, which: np.ndarray, first: datetime, hours: int) -> np.ndarra
                     at = first + timedelta(hours=h)
                     near = [(rank, abs(t - at), *values) for t, rank, *values in reports
                             if -timedelta(minutes=20) <= t - at <= timedelta(minutes=10)]
-                    # The direction comes from the report that gave the speed.
-                    for k, fields in ((0, (0,)), (1, (1, 2))):
+                    # The direction and the gust come from the report that gave the speed.
+                    for k, fields in ((0, (0,)), (1, (1, 2, 3))):
                         good = [r for r in sorted(near, key=lambda r: r[:2]) if np.isfinite(r[2 + k])]
                         for field in fields if good else ():
                             out[h, field, i] = good[0][2 + field]
@@ -161,10 +162,10 @@ def readings(table, which: np.ndarray, first: datetime, hours: int) -> np.ndarra
         held = stations.read_year([table["id"][int(i)] for i in which], first.year).astype(np.float32)
         held[held == stations.MISSING] = np.nan
         at = int((first - datetime(first.year, 1, 1)) / timedelta(hours=1))
-        block = held[at : at + hours, [0, 1, 3]] / stations.SCALE
-        out[np.ix_(range(len(block)), (0, 1, 2), which)] = block
+        block = held[at : at + hours, [0, 1, 3, 4]] / stations.SCALE
+        out[np.ix_(range(len(block)), (0, 1, 2, 3), which)] = block
     out[:, 0] = out[:, 0] * 1.8 + 32
-    out[:, 1] *= cases.MPH
+    out[:, [1, 3]] *= cases.MPH
     return out
 
 

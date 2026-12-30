@@ -23,8 +23,9 @@ ARCHIVE = "https://www.ncei.noaa.gov/oa/global-historical-climatology-network"
 LOWER_48 = (24.0, 49.6, -125.0, -66.5)
 
 #: Values are stored as 16-bit integers of ``value * 10``: degrees Celsius, m/s, mm, and the direction the wind blows
-#: from in degrees clockwise from north. A calm or variable wind has no direction.
-FIELDS = ("t", "wind", "rain", "direction")
+#: from in degrees clockwise from north. A calm or variable wind has no direction. A gust is in m/s and is missing from most
+#: hours, because a station reports one only when the wind rises and falls by enough.
+FIELDS = ("t", "wind", "rain", "direction", "gust")
 SCALE = 10
 MISSING = -32768
 
@@ -91,7 +92,7 @@ def hourly(body: bytes, year: int) -> np.ndarray:
     """
     parts = ("", "_Quality_Code", "_Source_Code")
     columns = ["DATE", "temperature_Report_Type"]
-    columns += [f"{v}{p}" for v in ("temperature", "wind_speed", "precipitation", "wind_direction") for p in parts]
+    columns += [f"{v}{p}" for v in ("temperature", "wind_speed", "precipitation", "wind_direction", "wind_gust") for p in parts]
     frame = pl.read_parquet(io.BytesIO(body), columns=columns)
     kind = pl.col("temperature_Report_Type").cast(pl.String).str.strip_chars()
     rank = pl.when(kind.is_in(_ROUTINE)).then(0).when(kind == "FM16").then(2).otherwise(1)
@@ -103,7 +104,7 @@ def hourly(body: bytes, year: int) -> np.ndarray:
         .filter(pl.col("at").is_not_null(), pl.col("off") <= 10)
         .select(
             "hour", "rank", "off", t=_clean("temperature"), wind=_clean("wind_speed"), rain=_clean("precipitation"),
-            direction=_clean("wind_direction"),
+            direction=_clean("wind_direction"), gust=_clean("wind_gust"),
             own=(pl.col("precipitation_Source_Code").cast(pl.String) != _LONG_RAIN).fill_null(True),
         )
         .with_columns(
@@ -112,13 +113,15 @@ def hourly(body: bytes, year: int) -> np.ndarray:
             rain=pl.when(pl.col("rain").is_between(0, _MOST_RAIN) & (pl.col("rank") == 0) & pl.col("own")).then("rain"),
             # A direction of 999 stands for a calm or variable wind, and 360 for north.
             direction=pl.when(pl.col("direction").is_between(1, 360) & (pl.col("wind") > 0)).then("direction"),
+            # Files of the 2000s hold gusts of 0 for none.
+            gust=pl.when((pl.col("gust") > pl.col("wind")) & (pl.col("gust") <= 90)).then("gust"),
             off=pl.col("off").abs(),
         )
         .sort("hour", "rank", "off", "t", "wind", nulls_last=True)
         .group_by("hour", maintain_order=True)
         .agg(pl.col("t").drop_nulls().first(), pl.col("wind").drop_nulls().first(), pl.col("rain").max(),
-             # The direction comes from the report that gave the speed.
-             pl.col("direction").filter(pl.col("wind").is_not_null()).first())
+             # The direction and the gust come from the report that gave the speed.
+             pl.col("direction", "gust").filter(pl.col("wind").is_not_null()).first())
     )
     start = datetime(year, 1, 1)
     hours = int((datetime(year + 1, 1, 1) - start) / timedelta(hours=1))

@@ -726,7 +726,7 @@ def _hours_of(root: Path, base: str, folder: str, begin: float, end: float, gap:
     def read(path: Path) -> tuple[np.ndarray, np.ndarray] | None:
         held = {"AORC": path, "ERA5": root / "era5" / f"{folder}_{path.name}", "GEFS": root / "first_hours" / path.name}[base]
         with np.load(held) as part:
-            hours, values = part["hours"], part["values"][:, :3]
+            hours, values = part["hours"], part["values"]
         some = (hours < begin - 24 * gap) | ((hours >= begin) & (hours < end))
         some &= np.isfinite(values[:, 0, : len(keep)]).any(1)
         wide = np.concatenate([keep, np.full(values.shape[2] - len(keep), places)])
@@ -764,23 +764,25 @@ def learn_past(root: str | Path, config: TrainConfig, base: str, test: int | Non
     trait, _ = local.traits(both, _stands_out(root, sites))
     airports, open_, said = None, np.flatnonzero(~hidden), guess
     if base != "AORC":
-        learn = {v: guess[v][..., early, :][..., open_] for v in past.VARIABLES}
-        came, when = {v: seen[v][..., early, :][..., open_] for v in past.VARIABLES}, hours[early]
+        learn = {v: guess[v][..., early, :][..., open_] for v in guess}
+        came, when = {v: seen[v][..., early, :][..., open_] for v in guess}, hours[early]
         if base == "ERA5":
             when_first, first = _hours_of(root, base, "early", np.inf, np.inf, 0, keep, False)
             seen_first = _seen_at(root, when_first, keep, [])
-            learn, came = ({v: np.concatenate([a[v][..., open_], b[v]], axis=-2) for v in past.VARIABLES}
+            learn, came = ({v: np.concatenate([a[v][..., open_], b[v]], axis=-2) for v in guess}
                            for a, b in ((first, learn), (seen_first, came)))
             when = np.concatenate([when_first, when])
         airports = past.Airports.fit(sites[open_], learn, came, when, log)
-        others = np.setdiff1d(np.arange(len(both)), open_)
         said = {}
-        for v in past.VARIABLES:
+        for v in guess:
+            # Only airports have gusts to compare with.
+            others = np.setdiff1d(np.arange(m if v == "gust" else len(both)), open_)
             given = guess[v][..., open_], guess["wind"][:, open_], seen[v][..., open_]
-            said[v] = np.empty_like(guess[v], dtype=np.float32)
+            said[v] = np.full_like(guess[v], np.nan, dtype=np.float32)
             said[v][..., open_] = airports.as_if_absent(v, sites[open_], *given, hours, nearest)
-            said[v][..., others] = airports.at(v, sites[others], guess[v][..., others], guess["wind"][:, others], hours,
-                                               np.arange(len(open_)), *given, nearest=nearest)
+            if len(others):
+                said[v][..., others] = airports.at(v, sites[others], guess[v][..., others], guess["wind"][:, others], hours,
+                                                   np.arange(len(open_)), *given, nearest=nearest)
         log(f"{base}: airports carried")
     made = past.Past.fit(airports, sites, trait, network, block, {v: x[..., early, :] for v, x in said.items()},
                          guess["vector"][..., early, :], {v: np.where(unseen, np.nan, x[..., early, :]) for v, x in seen.items()}, hours[early], log)
@@ -804,7 +806,7 @@ def learn_past(root: str | Path, config: TrainConfig, base: str, test: int | Non
                     .with_columns(method=pl.lit(name), variable=pl.lit(v)))
 
     last, speed = {v: x[..., late, :] for v, x in said.items()}, said["wind"][late]
-    for v in past.VARIABLES:
+    for v in guess:
         add(v, "analysis", guess[v][..., late, :])
         if airports is not None:
             add(v, "airports", last[v])
@@ -828,10 +830,10 @@ def _seen_at(root: Path, hours: np.ndarray, keep: np.ndarray, places: list[pl.Da
     when = [cases.EPOCH + timedelta(hours=int(h)) for h in hours]
     years = sorted({w.year for w in when})
     airports = cases.Observations(root, years)
-    parts = [np.stack([airports.at(int(h))[[0, 1, 3]] for h in hours])[:, :, keep]]
+    parts = [np.stack([airports.at(int(h))[[0, 1, 3, 4]] for h in hours])[:, :, keep]]
     for which, table in zip(store.PLACE_SETS, places):
         number = table.select("network", "id").with_row_index("station")
-        out = np.full((len(hours), 3, len(table)), np.nan, np.float32)
+        out = np.full((len(hours), 4, len(table)), np.nan, np.float32)
         held = {}
         for year in years:
             held |= {h: f for h, f in cases._readings(root, which, year).items() if h.year == year}
@@ -843,8 +845,9 @@ def _seen_at(root: Path, hours: np.ndarray, keep: np.ndarray, places: list[pl.Da
                     out[i, k, at] = got[name].cast(pl.Float64).fill_null(float("nan")).to_numpy()
         out[:, 0], out[:, 1] = out[:, 0] * 1.8 + 32, out[:, 1] * cases.MPH
         parts.append(out)
-    whole = np.concatenate(parts, axis=2)
-    return {"t": whole[:, 0], "wind": whole[:, 1], "vector": cases.hourly_vectors(whole[:, 1], whole[:, 2])}
+    seen = past.readings(*np.moveaxis(np.concatenate(parts, axis=2), 1, 0))
+    seen["gust"][:, int(keep.sum()) :] = np.nan
+    return seen
 
 
 def choose(sums: pl.DataFrame) -> tuple[dict[str, str], dict[str, tuple[int, ...]]]:
@@ -979,11 +982,12 @@ def past_errors(sums: pl.DataFrame) -> pl.DataFrame:
 
     ``miss`` is the mean absolute error: degrees Fahrenheit, mph, or degrees of direction where the wind blew at 10 mph or
     more. ``analysis_miss`` is the same for the analysis as published, and ``difference`` what the corrections changed.
-    ``open`` rows describe the wind over open ground, which only airports measure.
+    ``open`` rows describe the wind over open ground, which only airports measure, and their gusts.
     """
     windy = sums.filter((pl.col("variable") != "vector") | pl.col("windy"))
-    asks = [(b, v, "place", g, k) for b, v, g, k in windy.select("base", "variable", "group", "kind").unique(maintain_order=True).rows()]
-    asks += [(b, v, "airports", g, k) for b, v, _, g, k in asks if v != "t" and k == "airport"]
+    found = windy.select("base", "variable", "group", "kind").unique(maintain_order=True).rows()
+    asks = [(b, v, "place", g, k) for b, v, g, k in found if v != "gust"]
+    asks += [(b, v, "airports", g, k) for b, v, g, k in found if v != "t" and k == "airport"]
     rows = []
     for base, variable, method, group, kind in asks:
         part = windy.filter(pl.col("base") == base, pl.col("variable") == variable, pl.col("group") == group, pl.col("kind") == kind)

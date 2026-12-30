@@ -102,7 +102,10 @@ to 2.14 mph.
   source in 2018 would look like a change in the wind.
 - AORC takes in airports' readings, so its error at an airport left out of my training is flattered. City air monitors
   are the fairer test, because as far as I can tell AORC does not take them in.
-- Sixteen airports correct each hour. With eight, the error was within 0.4 percent of that.
+- The gust comes from ERA5's own gust, corrected in the same way. Its error at airports left out is 3.6 mph, and it
+  correlates with the reports at 0.80. The corrected mean wind alone correlates with them at 0.76.
+- Sixteen airports correct each hour: the nearest that reported in it, among the 64 nearest. With eight, the error was
+  within 0.4 percent of that.
 - Direction at the place is the source's own. Neither the airports of the hour nor a layer like the one for speed brought
   it closer to the readings at stations left out. In winds of 10 mph or more, that layer made ERA5's direction worse by
   0.5 to 0.7 degrees.
@@ -110,10 +113,10 @@ to 2.14 mph.
 ## Where NBM is used instead
 
 `predict` can fall back to a calibrated National Blend of Models (NBM), NOAA's own blend, in lead bands where the model
-does not beat it. No band needs that. At unseen stations the model beats calibrated NBM, carried there from its neighbors, in all four lead bands
-that NBM reaches, for all three variables. A station's own NBM bulletin is a harder benchmark. It beats the model at
-unseen stations in the first three days, by 0.14 to 0.18 °F and 0.13 to 0.15 mph, because NBM has that station's
-history and the model does not.
+does not beat it. No band needs that. At unseen stations the model beats calibrated NBM, carried there from its
+neighbors, in all four lead bands that NBM reaches, for all three variables. A station's own NBM bulletin is a harder
+benchmark. It beats the model at unseen stations in the first three days, by 0.14 to 0.18 °F and 0.13 to 0.15 mph,
+because NBM has that station's history and the model does not.
 
 ## Local layer
 
@@ -151,6 +154,6 @@ unless it gains by 1.64 standard errors at places left out, and because it is ho
 ## What I had already seen
 
 While I looked for revisions of NBM, I printed NBM's own monthly errors through December 2024, which covers the first
-half of the first final test year. Those errors showed me that its wind changed in January 2023 and May 2024, and I wrote
-the correction because of them. Both changes fall inside the development years, and so do the runs that set the
+half of the first final test year. Those errors showed me that its wind changed in January 2023 and May 2024, and I
+wrote the correction because of them. Both changes fall inside the development years, and so do the runs that set the
 correction's threshold. I had read no score of this model from a final test year.

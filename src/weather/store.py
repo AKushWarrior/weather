@@ -381,6 +381,8 @@ def write_guess(root: str | Path, base: str, path: str) -> str:
         hours = held["hours"]
     tables = [pl.read_parquet(root / f"{name}.parquet") for name in ("stations", *PLACE_SETS)]
     latitude, longitude = (np.concatenate([t[c].to_numpy() for t in tables]) for c in ("latitude", "longitude"))
-    read = era5.fields if base == "ERA5" else gefs.first_hours
-    _save(out, hours=hours, values=read(hours, latitude, longitude))
+    values = era5.fields(hours, latitude, longitude) if base == "ERA5" else gefs.first_hours(hours, latitude, longitude)
+    if base == "ERA5":
+        values = np.concatenate([values, era5.gusts(hours, latitude, longitude)[:, None]], axis=1)
+    _save(out, hours=hours, values=values)
     return "written"

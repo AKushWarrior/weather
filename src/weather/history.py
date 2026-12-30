@@ -14,6 +14,7 @@ Three analyses of past weather are read, each for what it does best:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -31,20 +32,40 @@ _FROM = {"t": 2016, "wind": 2018, "vector": 2018}
 def _readings(table: pl.DataFrame, near: np.ndarray, hours: np.ndarray) -> dict[str, np.ndarray]:
     """The readings of the stations ``near`` at ``hours`` since 1970, by ``past.VARIABLES``. The yearly files run a few days
     behind, and the Weather Service holds the last ones."""
-    out = np.full((len(hours), 3, len(near)), np.nan, np.float32)
+    out = np.full((len(hours), 4, len(near)), np.nan, np.float32)
     when = [cases.EPOCH + timedelta(hours=int(h)) for h in hours]
     for year in sorted({w.year for w in when}):
         rows = np.array([i for i, w in enumerate(when) if w.year == year])
         inside = hours[rows] - int((datetime(year, 1, 1) - cases.EPOCH) / timedelta(hours=1))
-        held = stations.read_year([table["id"][int(i)] for i in near], year)[inside][:, [0, 1, 3]].astype(np.float32)
+        held = stations.read_year([table["id"][int(i)] for i in near], year)[inside][:, [0, 1, 3, 4]].astype(np.float32)
         out[rows] = np.where(held == stations.MISSING, np.nan, held / stations.SCALE)
-    out[:, 0], out[:, 1] = out[:, 0] * 1.8 + 32, out[:, 1] * cases.MPH
+    out[:, 0], out[:, [1, 3]] = out[:, 0] * 1.8 + 32, out[:, [1, 3]] * cases.MPH
     late = np.flatnonzero(hours >= int((live.now() - timedelta(days=live.NWS_DAYS) - cases.EPOCH) / timedelta(hours=1)) + 1)
     if len(late):
         first, many = int(hours[late].min()), int(hours[late].max() - hours[late].min()) + 1
         fresh = live.readings(table, near, cases.EPOCH + timedelta(hours=first), many)[hours[late] - first][:, :, near]
-        out[late] = np.where(np.isfinite(fresh), fresh, out[late])
-    return {"t": out[:, 0], "wind": out[:, 1], "vector": cases.hourly_vectors(out[:, 1], out[:, 2])}
+        # The parts of a report on the wind stay together.
+        out[late, 0] = np.where(np.isfinite(fresh[:, 0]), fresh[:, 0], out[late, 0])
+        out[late, 1:] = np.where(np.isfinite(fresh[:, 1:2]), fresh[:, 1:], out[late, 1:])
+    return past.readings(*np.moveaxis(out, 1, 0))
+
+
+def _neighbors(airports: past.Airports, table: pl.DataFrame, sites: Sites, index: np.ndarray, hours: np.ndarray, wanted: np.ndarray,
+               variables: Iterable[str]) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """The airports that correct the points, and their readings. In early years many airports did not report, so more are read
+    until each point has ``past.NEAREST`` reports in every hour wanted, or its ``past.MOST`` nearest have been."""
+    near, count, left = np.empty(0, int), past.NEAREST, np.arange(len(sites))
+    seen = {v: np.empty((*((2,) if v == "vector" else ()), len(hours), 0), np.float32) for v in variables}
+    while len(left):
+        more = np.setdiff1d(np.union1d(airports.nearest(sites[left], variables, count), index[index >= 0]), near).astype(int)
+        read, near = _readings(table, more, hours), np.concatenate([near, more])
+        order = np.argsort(near)
+        near, seen = near[order], {v: np.concatenate([x, read[v]], axis=-1)[..., order] for v, x in seen.items()}
+        if count >= past.MOST:
+            break
+        left = left[airports.lacking(sites[left], count, near, seen, wanted[:, left])]
+        count *= 2
+    return near, seen
 
 
 def _groups(hours: np.ndarray) -> dict[tuple[int, str], np.ndarray]:
@@ -57,16 +78,18 @@ def _groups(hours: np.ndarray) -> dict[tuple[int, str], np.ndarray]:
 
 
 def reconstruct(learned: dict[str, Past], table: pl.DataFrame, sites: Sites, trait: np.ndarray, index: np.ndarray,
-                nudge: dict[str, np.ndarray], hours: np.ndarray, wanted: np.ndarray | None = None) -> dict[str, np.ndarray]:
+                nudge: dict[str, np.ndarray], hours: np.ndarray, wanted: np.ndarray | None = None, gusts: bool = False,
+                ) -> dict[str, np.ndarray]:
     """Past weather at ``hours`` since 1970 and the points of ``sites``, as ``(hours, points)``, or ``(2, hours, points)`` for
     a vector the wind comes from.
 
     ``learned`` holds ``Past`` by analysis, ``index`` the station each point is at, or -1, and ``nudge`` what the caller's
-    features add to the coefficients of each place. ``wanted``, ``(hours, points)``, limits what is read.
+    features add to the coefficients of each place. ``wanted``, ``(hours, points)``, limits what is read. ``gusts`` adds
+    ``open_gust``, for which ERA5's files are large.
     """
     hours, n = np.asarray(hours), len(sites)
     wanted = np.ones((len(hours), n), bool) if wanted is None else wanted
-    out = {v: np.full((len(hours), n), np.nan, np.float32) for v in ("t", "wind", "open", "rain")}
+    out = {v: np.full((len(hours), n), np.nan, np.float32) for v in ("t", "wind", "open", "rain") + (("open_gust",) if gusts else ())}
     out |= {v: np.full((2, len(hours), n), np.nan, np.float32) for v in ("vector", "open_vector")}
     out |= {f"{v}_from": np.full(len(hours), "", dtype=object) for v in ("t", "wind", "open")}
     for (year, coarse), rows in _groups(hours).items():
@@ -74,7 +97,7 @@ def reconstruct(learned: dict[str, Past], table: pl.DataFrame, sites: Sites, tra
         if not len(points):
             continue
         here, at = _one(learned, coarse, year, table, sites[points], trait[points], index[points],
-                        {v: c[points] for v, c in nudge.items()}, hours[rows], wanted[np.ix_(rows, points)]), np.ix_(rows, points)
+                        {v: c[points] for v, c in nudge.items()}, hours[rows], wanted[np.ix_(rows, points)], gusts), np.ix_(rows, points)
         for name, value in here.items():
             if name.endswith("_from"):
                 out[name][rows] = value
@@ -84,20 +107,27 @@ def reconstruct(learned: dict[str, Past], table: pl.DataFrame, sites: Sites, tra
 
 
 def _one(learned: dict[str, Past], coarse: str, year: int, table: pl.DataFrame, sites: Sites, trait: np.ndarray, index: np.ndarray,
-         nudge: dict[str, np.ndarray], hours: np.ndarray, wanted: np.ndarray) -> dict:
+         nudge: dict[str, np.ndarray], hours: np.ndarray, wanted: np.ndarray, gusts: bool) -> dict:
     """``reconstruct`` within one year and one coarse analysis."""
     made, everyone = learned[coarse], Sites.of(table)
-    near = np.union1d(made.airports.nearest(sites), index[index >= 0]).astype(int)
-    seen = _readings(table, near, hours)
+    near, seen = _neighbors(made.airports, table, sites, index, hours, wanted, [v for v in past.VARIABLES if gusts or v != "gust"])
     latitude, longitude = (np.concatenate([getattr(sites, f), getattr(everyone, f)[near]]) for f in ("latitude", "longitude"))
-    read = era5.fields if coarse == "ERA5" else lambda *asks: gefs.first_hours(*asks, newest=live.newest_run(live.now(), 9))
-    guess, n = past.plain(read(hours, latitude, longitude)), len(sites)
+    if coarse == "ERA5":
+        held = era5.fields(hours, latitude, longitude)
+        if gusts:
+            held = np.concatenate([held, era5.gusts(hours, latitude, longitude)[:, None]], axis=1)
+    else:
+        held = gefs.first_hours(hours, latitude, longitude, newest=live.newest_run(live.now(), 9))[:, : 4 if gusts else 3]
+    guess, n = past.plain(held), len(sites)
     speed = guess["wind"]
     # What an airport at each point would have read.
     said = {v: made.airports.at(v, sites, guess[v][..., :n], speed[:, :n], hours, near, guess[v][..., n:], speed[:, n:], seen[v], index)
-            for v in past.VARIABLES}
+            for v in guess}
     fine = year in aorc.years()
     out = {"open": said["wind"], "open_vector": said["vector"], "open_from": coarse}
+    if gusts:
+        # Each is corrected by itself, and a gust is no weaker than the wind.
+        out["open_gust"] = np.maximum(said["gust"], said["wind"])
     if fine:
         origin = int((datetime(year, 1, 1) - cases.EPOCH) / timedelta(hours=1))
         names = (("t",) if year >= _FROM["t"] else ()) + (("u", "v") if year >= _FROM["wind"] else ()) + ("rain",)
@@ -121,7 +151,8 @@ def _one(learned: dict[str, Past], coarse: str, year: int, table: pl.DataFrame, 
     # At a station, its own reading stands wherever there is one.
     own = np.flatnonzero(index >= 0)
     spot = np.searchsorted(near, index[own])
-    for name, v in (("t", "t"), ("wind", "wind"), ("open", "wind"), ("vector", "vector"), ("open_vector", "vector")):
+    for name, v in (("t", "t"), ("wind", "wind"), ("open", "wind"), ("vector", "vector"), ("open_vector", "vector"),
+                    *((("open_gust", "gust"),) if gusts else ())):
         reading = seen[v][..., spot]
         out[name][..., own] = np.where(np.isfinite(reading), reading, out[name][..., own])
     return out
@@ -136,6 +167,8 @@ def to_frame(made: dict[str, np.ndarray], hours: np.ndarray) -> pl.DataFrame:
         turned = np.degrees(np.arctan2(vector[0], vector[1])) % 360
         out |= {f"{name}_speed": speed.ravel(), f"{name}_direction": turned.ravel(),
                 f"{name}_to_east": -vector[0].ravel(), f"{name}_to_north": -vector[1].ravel()}
+    if "open_gust" in made:
+        out["open_wind_gust"] = made["open_gust"].ravel()
     out["precipitation"] = made["rain"].ravel()
     out |= {f"{name}_from": np.repeat(made[f"{v}_from"].astype(str), n) for name, v in (("temperature", "t"), ("wind", "wind"), ("open_wind", "open"))}
     return pl.DataFrame(out).with_columns(pl.col(pl.Float32, pl.Float64).cast(pl.Float64).fill_nan(None))

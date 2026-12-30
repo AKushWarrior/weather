@@ -323,7 +323,7 @@ def _between(held: dict[str, np.ndarray], names: tuple[str, ...]) -> None:
 
 # The operational runs ---------------------------------------------------------------------------------------------
 
-_T, _RH, _U, _V = ":TMP:2 m above", ":RH:2 m above", ":UGRD:10 m above", ":VGRD:10 m above"
+_T, _RH, _U, _V, _GUST = ":TMP:2 m above", ":RH:2 m above", ":UGRD:10 m above", ":VGRD:10 m above", ":GUST:surface"
 _RAIN, _CLOUD, _P = ":APCP:surface", ":TCDC:entire atmosphere", ":PRMSL:mean sea"
 
 
@@ -402,13 +402,13 @@ def operational(init: datetime, sampler: Sampler, steps=None, parallel: int = 12
 
 def first_hours(hours: np.ndarray, latitude: np.ndarray, longitude: np.ndarray, newest: datetime | None = None,
                 parallel: int = 12) -> np.ndarray:
-    """``(hours, 3, points)`` at ``hours`` since 1970: the ensemble mean of temperature in degrees Celsius and of the wind
-    eastward and northward in m/s, from the newest run at least 3 hours old by then. ``newest`` is the last run there is.
-    An hour before the operational runs, or whose run NOAA has lost, is NaN.
+    """``(hours, 4, points)`` at ``hours`` since 1970: the ensemble mean of temperature in degrees Celsius, and of the wind
+    eastward, the wind northward, and the gust in m/s, from the newest run at least 3 hours old by then. ``newest`` is the
+    last run there is. An hour before the operational runs, or whose run NOAA has lost, is NaN.
 
     A run's first hours are close to an analysis of the weather, and they are out the same day.
     """
-    sampler, out = Sampler(latitude, longitude), np.full((len(hours), 3, len(latitude)), np.nan, np.float32)
+    sampler, out = Sampler(latitude, longitude), np.full((len(hours), 4, len(latitude)), np.nan, np.float32)
     plan = []
     for hour in hours:
         when = datetime(1970, 1, 1) + timedelta(hours=int(hour))
@@ -421,11 +421,11 @@ def first_hours(hours: np.ndarray, latitude: np.ndarray, longitude: np.ndarray, 
     def read(ask: tuple[datetime, int]) -> np.ndarray | None:
         url = operational_url(*ask, "geavg")
         try:
-            ranges = net.spans(net.get(url + ".idx").decode(), [_T, _U, _V])
-            t, u, v = (sampler.at(decode(net.get(url, span))) for span in ranges)
+            ranges = net.spans(net.get(url + ".idx").decode(), [_T, _U, _V, _GUST])
+            t, u, v, gust = (sampler.at(decode(net.get(url, span))) for span in ranges)
         except net.NotFound:
             return None
-        return np.stack([t - 273.15, u, v])
+        return np.stack([t - 273.15, u, v, gust])
 
     with ThreadPoolExecutor(parallel) as pool:
         held = dict(zip(asks, pool.map(read, asks)))

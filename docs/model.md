@@ -51,9 +51,9 @@ The distribution is for the wind when it has a direction. Stations report none w
 
 ## Forecasts from past dates
 
-A model that has learned from the years after a forecast knows more than anyone did then. `forecast_historical` therefore
-picks a version that learned only from earlier years, with a gap of 16 days so that no outcome is shared. There are
-13 such versions, and this table says what taught the one that serves each issue time.
+A model that has learned from the years after a forecast knows more than anyone did then. `forecast_historical`
+therefore picks a version that learned only from earlier years, with a gap of 16 days so that no outcome is shared.
+There are 13 such versions, and this table says what taught the one that serves each issue time.
 
 | Forecast issued | Learned from |
 |---|---|
@@ -132,7 +132,7 @@ weight in all six trials.
 
 | What | Years | Source |
 |---|---|---|
-| Open wind (speed and direction) | All | ERA5, corrected to the airports of that hour |
+| Open wind (speed, direction, and gust) | All | ERA5, corrected to the airports of that hour |
 | Temperature at the place | Through 2015 | ERA5, corrected to the airports and then to the place |
 | | Since 2016 | NOAA's 1 km analysis (AORC), corrected to the place |
 | Wind at the place | Through 2017 | ERA5, corrected to the airports and then to the place |
@@ -150,5 +150,11 @@ are carried from the 16 nearest airports that reported.
 ERA5 and AORC run months behind. The most recent hours use the first hours of GEFS runs in place of ERA5, corrected in
 the same two steps, and URMA's hourly precipitation. The columns `temperature_from`, `wind_from`, and `open_wind_from`
 name the source of each row.
+
+With `gusts=True`, the table also has `open_wind_gust`. A station reports a gust only when the wind rises and falls by
+enough, and most hours have none. The column therefore holds the gust an airport there would report, or the mean wind in
+an hour when it would report none. ERA5 has a gust for every hour, and it is far too high for a quantity defined that
+way. The same two corrections bring it down. In the strongest hours the result still falls short of the reported gust,
+because an estimate made from stations around a point is smoother than a reading at it.
 
 A location within 1 km of a station returns that station's own readings wherever it has them.

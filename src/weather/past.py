@@ -18,6 +18,7 @@ no correction that I tried brought the direction closer to the readings, so it i
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -27,9 +28,15 @@ from . import direction, local
 from .learn import Batch, _offset_basis
 from .place import Kriging, Sites
 
-VARIABLES = ("t", "wind", "vector")
+#: ``gust`` is what an airport reports as a gust, or the mean wind in an hour when it reports none.
+VARIABLES = ("t", "wind", "vector", "gust")
+#: What a station's difference multiplies, and what can't fall below zero.
+_SPEEDS = ("wind", "gust")
 #: The airports whose readings correct an hour at one point.
 NEAREST = 16
+#: As many of a point's nearest airports are looked at to find them, because not every airport reports in every hour. In 1999
+#: about a third did. ``_carry`` packs who reported into 64 bits.
+MOST = 64
 _LEAST, _MOST = 0.25, 4.0
 
 
@@ -84,7 +91,7 @@ def lessons(variable: str, guess: np.ndarray, seen: np.ndarray, hours: np.ndarra
     good = np.flatnonzero(np.isfinite(guess + seen).ravel())
     batch, was = batch[good], guess.ravel()[good].astype(float)
     x = local.basis(batch, longitude)
-    if variable == "wind":
+    if variable in _SPEEDS:
         x = x * np.maximum(was, 1.0)[:, None]
     return local.solve_each(batch, x, seen.ravel()[good] - was, np.ones(len(good)), n)
 
@@ -111,20 +118,30 @@ def without_own(left: np.ndarray, kernel: Kriging, sites: Sites, nearest: int = 
 def _carry(left: np.ndarray, kernel: Kriging, near: Sites, cross: np.ndarray, nearest: int) -> np.ndarray:
     # The parts of a vector are reported together, so they share their weights.
     parts = left.reshape(-1, *left.shape[-2:])
-    there = np.isfinite(parts).all(0)
-    held, order = np.nan_to_num(parts), np.argsort(-cross * there.mean(0), axis=1)[:, :nearest]
+    there, held = np.isfinite(parts).all(0), np.nan_to_num(parts)
     out = np.zeros((*parts.shape[:2], len(cross)), np.float32)
+    row = np.arange(parts.shape[1])[:, None]
 
     def one(j: int) -> None:
-        use = order[j]
-        shared = (1 - kernel.own) * Kriging._shared(near[use], near[use], kernel.reach, kernel.climb)
-        shared[np.diag_indices_from(shared)] += kernel.own + 1e-6
+        close = np.argsort(-cross[j], kind="stable")[:MOST]
+        close = close[cross[j, close] > 0]
+        if not len(close):
+            return
+        # The nearest that reported in the hour itself, so that an hour's answer doesn't depend on which others are asked for.
+        used = there[:, close]
+        used &= np.cumsum(used, axis=1) <= nearest
         # The pattern of who reported repeats from hour to hour.
-        patterns, which = np.unique(there[:, use], axis=0, return_inverse=True)
+        bits = np.zeros((len(used), MOST // 8), np.uint8)
+        bits[:, : -(-len(close) // 8)] = np.packbits(used, axis=1)
+        _, first, which = np.unique(bits.view(np.uint64).ravel(), return_index=True, return_inverse=True)
+        pick = np.argsort(~used[first], axis=1, kind="stable")[:, :nearest]
+        full = np.take_along_axis(used[first], pick, axis=1)
+        shared = (1 - kernel.own) * Kriging._shared(near[close], near[close], kernel.reach, kernel.climb)
+        shared[np.diag_indices_from(shared)] += kernel.own + 1e-6
         # A station that is missing is one whose reading says nothing.
-        systems = shared[None] + np.where(patterns, 0, 1e9)[:, :, None] * np.eye(len(use))
-        weights = np.linalg.solve(systems, (cross[j, use] * patterns)[:, :, None])[:, :, 0]
-        out[:, :, j] = np.einsum("phs,hs->ph", held[:, :, use], weights[which.ravel()])
+        systems = shared[pick[:, :, None], pick[:, None, :]] + np.where(full, 0, 1e9)[:, :, None] * np.eye(pick.shape[1])
+        weights = np.linalg.solve(systems, (cross[j, close[pick]] * full)[:, :, None])[:, :, 0]
+        out[:, :, j] = np.einsum("phs,hs->ph", held[:, row, close[pick][which]], weights[which])
 
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(one, range(len(cross))))
@@ -145,9 +162,9 @@ class Airports:
     def fit(cls, sites: Sites, guess: dict[str, np.ndarray], seen: dict[str, np.ndarray], hours: np.ndarray, log=lambda *_: None,
             seed: int = 0) -> Airports:
         """``guess`` and ``seen`` hold the analysis and the readings, by variable: ``(hours, sites)``, or ``(2, hours, sites)``
-        for the vector."""
+        for the vector. What ``guess`` lacks is not learned."""
         made, kept, hourly, rng = {}, {}, {}, np.random.default_rng(seed)
-        for v in VARIABLES:
+        for v in (v for v in VARIABLES if v in guess):
             who, value, noise = lessons(v, guess[v], seen[v], hours, guess["wind"], sites.longitude)
             fine = np.isfinite(value).all(1) & np.isfinite(noise).all(1)
             who, value, noise = who[fine], value[fine], noise[fine]
@@ -163,14 +180,25 @@ class Airports:
                 f"hour's {hourly[v].reach:.0f} km with {hourly[v].own:.2f}")
         return cls(made, kept, hourly)
 
-    def nearest(self, to: Sites, count: int = NEAREST) -> np.ndarray:
-        """The positions of the airports that correct any variable at ``to``."""
-        found = set()
-        for v, kernel in self.hourly.items():
-            sites, who = self.usual[v].sites, self.stations[v]
-            close = Kriging._shared(to, sites, kernel.reach, kernel.climb)
-            found |= set(who[np.argsort(-close, axis=1)[:, :count]].ravel().tolist())
-        return np.array(sorted(found), dtype=int)
+    def _close(self, variable: str, to: Sites, count: int) -> np.ndarray:
+        """``(points, count)`` positions of the airports that say most about an hour at each point of ``to``."""
+        kernel, who = self.hourly[variable], self.stations[variable]
+        close = Kriging._shared(to, self.usual[variable].sites, kernel.reach, kernel.climb)
+        return who[np.argsort(-close, axis=1, kind="stable")[:, :count]]
+
+    def nearest(self, to: Sites, variables: Iterable[str], count: int = NEAREST) -> np.ndarray:
+        """The positions of the ``count`` airports nearest to each point, for any of the variables."""
+        return np.unique(np.concatenate([self._close(v, to, count).ravel() for v in variables])).astype(int)
+
+    def lacking(self, to: Sites, count: int, near: np.ndarray, seen: dict[str, np.ndarray], wanted: np.ndarray) -> np.ndarray:
+        """Which points have fewer than ``NEAREST`` reports from their ``count`` nearest airports, for a variable of ``seen``
+        in an hour that ``wanted``, ``(hours, points)``, marks. ``near`` holds the positions of the airports in ``seen``."""
+        out = np.zeros(len(to), bool)
+        for v, x in seen.items():
+            heard = np.isfinite(x).reshape(-1, *x.shape[-2:]).all(0)
+            reports = heard[:, np.searchsorted(near, self._close(v, to, count))].sum(2)
+            out |= ((reports < NEAREST) & wanted).any(0)
+        return out
 
     def at(self, variable: str, to: Sites, guess: np.ndarray, speed: np.ndarray, hours: np.ndarray, near: np.ndarray,
            guess_near: np.ndarray, speed_near: np.ndarray, seen_near: np.ndarray, same: np.ndarray | None = None,
@@ -189,7 +217,7 @@ class Airports:
         out = usual(variable, guess, hours, speed, to.longitude, there)
         place = {int(s): i for i, s in enumerate(spot)}
         out = out + carry_hours(left, self.hourly[variable], sites, to, np.array([place.get(int(s), -1) for s in own]), nearest)
-        return np.maximum(out, 0) if variable == "wind" else out
+        return np.maximum(out, 0) if variable in _SPEEDS else out
 
     def as_if_absent(self, variable: str, sites: Sites, guess: np.ndarray, speed: np.ndarray, seen: np.ndarray, hours: np.ndarray,
                      nearest: int = NEAREST) -> np.ndarray:
@@ -201,7 +229,7 @@ class Airports:
         out = np.full((*seen.shape[:-1], len(sites)), np.nan, np.float32)
         out[..., who] = usual(variable, guess, hours, speed, near.longitude, others)
         out[..., who] += without_own(left, self.hourly[variable], near, nearest)
-        return np.maximum(out, 0) if variable == "wind" else out
+        return np.maximum(out, 0) if variable in _SPEEDS else out
 
 
 @dataclass(frozen=True)
@@ -249,9 +277,17 @@ class Past:
 
 
 def plain(values: np.ndarray) -> dict[str, np.ndarray]:
-    """``(hours, 3 or more, points)`` of degrees Celsius and m/s eastward and northward as temperature in degrees Fahrenheit,
-    wind in mph, and the vector the wind comes from in mph."""
+    """``(hours, 3 or 4, points)`` of degrees Celsius and m/s eastward, northward, and in gusts as temperature in degrees
+    Fahrenheit, wind in mph, the vector the wind comes from in mph, and the gust in mph."""
     from .cases import MPH
 
-    return {"t": values[:, 0] * 1.8 + 32, "wind": np.hypot(values[:, 1], values[:, 2]) * MPH,
-            "vector": -np.stack([values[:, 1], values[:, 2]]) * MPH}
+    out = {"t": values[:, 0] * 1.8 + 32, "wind": np.hypot(values[:, 1], values[:, 2]) * MPH,
+           "vector": -np.stack([values[:, 1], values[:, 2]]) * MPH}
+    return out | ({"gust": values[:, 3] * MPH} if values.shape[1] > 3 else {})
+
+
+def readings(t: np.ndarray, wind: np.ndarray, direction: np.ndarray, gust: np.ndarray) -> dict[str, np.ndarray]:
+    """Readings by ``VARIABLES``, from degrees Fahrenheit, mph, and the direction the wind comes from."""
+    from .cases import hourly_vectors
+
+    return {"t": t, "wind": wind, "vector": hourly_vectors(wind, direction), "gust": np.where(np.isfinite(gust), gust, wind)}

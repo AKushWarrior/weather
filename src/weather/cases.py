@@ -277,7 +277,7 @@ class Observations:
         self.first = hours_since(datetime(years[0], 1, 1))
         self.values = np.where(stored == stations.MISSING, np.nan, stored.astype(np.float32) / stations.SCALE)
         self.values[:, 0] = self.values[:, 0] * 1.8 + 32
-        self.values[:, 1] *= MPH
+        self.values[:, [i for i, name in enumerate(stations.FIELDS[: self.values.shape[1]]) if name in ("wind", "gust")]] *= MPH
 
     def windows(self, start: np.ndarray, width: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Temperature, wind, and rain for windows at hours since 1970. A window past the end is missing."""

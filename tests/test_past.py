@@ -36,21 +36,38 @@ def test_a_point_at_a_station_gets_its_reading_and_a_hidden_station_does_not():
     assert np.abs(few - past.carry_hours(left, kernel, sites, _country(4, 1), nearest=25)).mean() < 0.1
 
 
+def test_an_hour_does_not_depend_on_what_else_is_asked_for():
+    """Neither on the other hours, nor on airports beyond the ones that reported nearest to the point."""
+    sites, to = _country(120), _country(3, 1)
+    kernel = Kriging(sites, 0, 200.0, 500.0, 0.2, np.zeros(120), np.zeros((120, 1)), np.ones(1))
+    rng = np.random.default_rng(8)
+    left = np.where(rng.random((40, 120)) < 0.4, rng.normal(0, 1, (40, 120)), np.nan)
+    out = past.carry_hours(left, kernel, sites, to)
+    np.testing.assert_allclose(past.carry_hours(left[7:8], kernel, sites, to)[0], out[7], atol=1e-5)
+    for j in range(3):
+        cross = Kriging._shared(to[np.array([j])], sites, 200.0, 500.0)[0]
+        heard = np.flatnonzero(np.isfinite(left[7]))
+        nearest = np.sort(heard[np.argsort(-cross[heard])][: past.NEAREST])
+        alone = past.carry_hours(left[7:8, nearest], kernel, sites[nearest], to[np.array([j])])
+        np.testing.assert_allclose(alone[0, 0], out[7, j], atol=1e-5)
+
+
 def test_what_airports_usually_differ_by_is_learned_and_taken_out():
     rng, hours, n = np.random.default_rng(4), 450_000 + 35 * np.arange(400), 60
     sites = _country(n, 5)
     wind = rng.gamma(4, 2.5, (400, n)).astype(np.float32)
     turned = rng.uniform(-np.pi, np.pi, (400, n))
     vector = np.stack([np.sin(turned), np.cos(turned)]) * wind
-    guess = {"t": rng.normal(60, 15, (400, n)), "wind": wind * 0.7, "vector": vector}
+    guess = {"t": rng.normal(60, 15, (400, n)), "wind": wind * 0.7, "vector": vector, "gust": wind * 2}
     seen = {"t": guess["t"] + 3 + rng.normal(0, 0.5, (400, n)), "wind": wind + rng.normal(0, 0.3, (400, n)),
-            "vector": vector + np.stack([vector[1], -vector[0]]) * 0.3 + rng.normal(0, 0.5, (2, 400, n))}
+            "vector": vector + np.stack([vector[1], -vector[0]]) * 0.3 + rng.normal(0, 0.5, (2, 400, n)),
+            "gust": wind * 1.4 + rng.normal(0, 0.3, (400, n))}
     open_ = np.arange(50)
     taught = [{k: v[..., :50] for k, v in held.items()} for held in (guess, seen)]
     fitted = past.Airports.fit(sites[open_], *taught, hours)
-    assert set(fitted.nearest(sites[np.array([55])], 5)) <= set(range(50))
+    assert set(fitted.nearest(sites[np.array([55])], past.VARIABLES, 5)) <= set(range(50))
     to = np.arange(50, n)
-    for v, most in (("t", 0.7), ("wind", 0.6), ("vector", 0.7)):
+    for v, most in (("t", 0.7), ("wind", 0.6), ("vector", 0.7), ("gust", 0.6)):
         given = guess[v][..., :50], guess["wind"][:, :50], seen[v][..., :50]
         out = fitted.at(v, sites[to], guess[v][..., to], guess["wind"][:, to], hours, open_, *given)
         assert np.abs(out - seen[v][..., to]).mean() < most * 1.3

@@ -297,7 +297,7 @@ class WeatherModel:
             return out.drop("_row")
         return out.join(pl.concat(parts), on="_row", how="left", maintain_order="left").drop("_row")
 
-    def history(self, start: datetime, end: datetime) -> pl.DataFrame:
+    def history(self, start: datetime, end: datetime, gusts: bool = False) -> pl.DataFrame:
         """The weather that came at each location, for every hour from ``start`` through ``end``, back to 1979. For what was
         forecast, call ``forecast_historical``.
 
@@ -310,16 +310,20 @@ class WeatherModel:
         source, which ``temperature_from``, ``wind_from``, and ``open_wind_from`` name. ``history`` in the package
         describes the sources, and ``docs/results.md`` their errors at stations left out.
 
-        A year takes about 1.5 GB of transfer, however many locations there are, and each location adds about 0.2 GB.
+        ``gusts`` adds ``open_wind_gust``: the gust an airport there would report, or the mean wind in an hour when it would
+        report none.
+
+        A year takes about 1.5 GB of transfer, however many locations there are, and each location adds about 0.2 GB. Gusts
+        take another 16 GB.
         """
         first, last = _utc(start), _utc(end)
         if last < first:
             raise ValueError(f"the end ({end}) is before the start ({start})")
         first = first.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1) * (first.minute + first.second + first.microsecond > 0)
         hours = np.arange(cases.hours_since(first), cases.hours_since(last) + 1)
-        return history.to_frame(self._past(hours), hours)
+        return history.to_frame(self._past(hours, gusts=gusts), hours)
 
-    def history_batch(self, asks) -> pl.DataFrame:
+    def history_batch(self, asks, gusts: bool = False) -> pl.DataFrame:
         """``history`` for many combinations of location and hour, each file read once.
 
         ``asks`` is a table with a row for each: ``location``, the position of a location in the model, and ``time``, a whole
@@ -335,10 +339,10 @@ class WeatherModel:
             return out
         wanted = np.zeros((len(hours), len(self.points)), bool)
         wanted[row, place] = True
-        found = history.to_frame(self._past(hours, wanted), hours)[row * len(self.points) + place]
+        found = history.to_frame(self._past(hours, wanted, gusts), hours)[row * len(self.points) + place]
         return out.hstack(found.drop("location", "time"))
 
-    def _past(self, hours: np.ndarray, wanted: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    def _past(self, hours: np.ndarray, wanted: np.ndarray | None = None, gusts: bool = False) -> dict[str, np.ndarray]:
         from .pool import past_weather
 
         if len(hours) and cases.EPOCH + timedelta(hours=int(hours[0])) < history.FIRST:
@@ -349,7 +353,7 @@ class WeatherModel:
         # What the caller's features add to a place's difference in the forecasts holds for its past as well.
         nudge = {v: np.where(self.index[:, None] >= 0, 0.0, c - self.pooled.local[v].surface.at(sites, self.trait))
                  for v, c in self.apart.items()}
-        out = history.reconstruct(past_weather(self.config), self.pooled.table, sites, self.trait, self.index, nudge, hours, wanted)
+        out = history.reconstruct(past_weather(self.config), self.pooled.table, sites, self.trait, self.index, nudge, hours, wanted, gusts)
         out["t"] += self.correction.shift
         for name in ("wind", "vector"):
             out[name] *= self.correction.ratio

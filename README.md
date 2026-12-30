@@ -32,8 +32,8 @@ The library needs Python 3.12 or later.
 pip install https://github.com/AKushWarrior/weather/archive/refs/heads/main.zip
 ```
 
-The first call downloads the shared model and a relief map of the country (96 MB together) to `~/.cache/weather`.
-To keep them elsewhere, set the `WEATHER_CACHE` environment variable. A forecast from a past date downloads the version of
+The first call downloads the shared model and a relief map of the country (96 MB together) to `~/.cache/weather`. To
+keep them elsewhere, set the `WEATHER_CACHE` environment variable. A forecast from a past date downloads the version of
 the model for that date, 14 to 28 MB, and past weather needs another 19 MB.
 
 The files that the first call downloads aren't published yet, and until they are, it stops with an error. The
@@ -80,8 +80,8 @@ For an issue time from July 2005 on, it uses a version of the model that learned
 begins too late to teach a version for the years before that, so those forecasts use weights that saw later years, and
 `forecast.weights_saw_later` is then true. Runs go back to December 1984, with a few days missing.
 
-For many combinations of place, issue time, and target time, pass a table to `forecast_batch`. It reads each run once and
-returns your table with the forecasts beside it, row for row.
+For many combinations of place, issue time, and target time, pass a table to `forecast_batch`. It reads each run once
+and returns your table with the forecasts beside it, row for row.
 
 ```python
 model.forecast_batch({"location": [0, 2], "issue_time": [datetime(2010, 9, 9, 17), datetime(2023, 9, 7, 17)],
@@ -94,7 +94,7 @@ model.forecast_batch({"location": [0, 2], "issue_time": [datetime(2010, 9, 9, 17
 
 ```python
 model.history(datetime(2010, 9, 12), datetime(2010, 9, 13))    # every hour, for every place
-model.history_batch({"location": [0, 2], "time": [datetime(2010, 9, 12, 17), datetime(2023, 9, 10, 17)]})
+model.history_batch({"location": [0, 2], "time": [datetime(2010, 9, 12, 17), datetime(2023, 9, 10, 17)]}, gusts=True)
 ```
 
 It starts from hourly analyses of the atmosphere and corrects them with airports' readings from the same hour and with
@@ -111,7 +111,8 @@ A finer analysis serves the later years. It is published once a year, so 2026 ha
 columns `temperature_from` and `wind_from` name the source of each hour. The open wind has one source in every year
 apart from the last three months or so, and it suits a comparison across years.
 
-A year takes about 1.5 GB of transfer however many places you have, so ask for the hours you need.
+Gusts are read only when you ask for them, because their files are large. A year takes about 1.5 GB of transfer however
+many places you have, and 16 GB more with gusts, so ask for the hours you need.
 
 ## Two winds
 
@@ -162,7 +163,7 @@ places, the effect of each feature, and how far past weather is from the reading
 
 ## Limits
 
-- It covers the lower 48 states. It has no gusts and no snow depth.
+- It covers the lower 48 states. It has no snow depth, and it gives gusts for the past only.
 - Forecasts are tied to version 12 of NOAA's Global Ensemble Forecast System (GEFS). When NOAA replaces that version,
   they stop with an error until the model is trained again.
 - NBM ends 11 days out. Past that, the model has only GEFS and the climate to work from.
