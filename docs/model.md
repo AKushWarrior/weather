@@ -138,6 +138,10 @@ The layer trains on the first three days of each forecast and is applied at ever
 Each change is judged on small blocks of training places that were left out. It is kept only when its gain is more than
 1.64 standard errors.
 
+Because the layer is fitted to all your places together, a place's forecast depends a little on the others you train with
+it. I trained two places alone, as a pair, and among 41. The temperature moved by up to 0.2 °F and the wind by up to 0.03
+mph.
+
 Expect the national layer to stand. I tried six unlike sets of points in two test years, and no set's ground differed
 enough to change it. What makes a forecast local is the layer reading your points' own ground and the stations around
 them. The `tuning` table in the report has the error before and after for your set.
