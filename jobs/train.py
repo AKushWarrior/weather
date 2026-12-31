@@ -424,7 +424,7 @@ def past(first: int, development: str, final: str, turning: str, editions: str):
         pooled.nbm_bands = {v: () for v in pooled.stage}
     pooled.compass.stage, pooled.compass.nbm_bands = pooled.stage["direction"], pooled.nbm_bands["direction"]
     pooled.until = validate.season_start(first) if first in (*pool.DEVELOPMENT, *pool.FINAL) else validate.spans(first)[0][1]
-    path = root / "release" / f"past-{first}-1.npz"
+    path = root / "release" / pool.past_name(first)
     files.save(path, pooled)
     volume.commit()
     return {"file": path.name, "megabytes": path.stat().st_size / 1e6, "stages": pooled.stage}
@@ -432,7 +432,8 @@ def past(first: int, development: str, final: str, turning: str, editions: str):
 
 @app.local_entrypoint()
 def pasts(development: str, final: str, turning: str = "", editions: str = "editions", only: str = ""):
-    """The files for historical forecasts. They take their stages from the file that ``release`` writes, so run that first."""
+    """The files for historical forecasts. They take their stages from the file that ``release`` writes, so run that first.
+    ``development`` and ``final`` name the runs to pack: the scored ones, or a run that left no airport out."""
     from weather import pool, validate
 
     asks = [(y, development, final, turning, editions) for y in (*pool.PAST, validate.BEFORE) if not only or str(y) in only.split(",")]

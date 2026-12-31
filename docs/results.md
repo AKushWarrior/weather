@@ -2,7 +2,8 @@
 
 I scored the model on two final test years, July 2024 to June 2026, after every choice in the [choices made before the
 final test](choices.md) was committed. It trained only on the years before each one, with a gap of 16 days. About a fifth
-of the stations, in whole clusters, were left out of training altogether.
+of the stations, in whole clusters, were left out of training altogether. The model files that the library downloads
+learned from every station, so they are later fits of the same model.
 
 This page has the second reading of those years. I read them once, changed three things on the evidence of earlier years
 alone, committed the changes, and read them again. The section on the two readings compares them.

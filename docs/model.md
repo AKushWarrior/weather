@@ -96,13 +96,16 @@ There are 13 such versions, and this table says what taught the one that serves 
 The first two rows are exceptions. NOAA's reforecast starts in 2000, so nothing comes before it to learn from, and
 `weights_saw_later` is true for those forecasts. The scores of these versions are in the [results](results.md).
 
-Three things about the past differ from a forecast today. Before September 2020 the runs come from a reforecast with five
-members, which NOAA made afterward with the model of 2020. NBM enters only from July 2021, because its archive is short.
-And the versions that serve issue times since July 2021 are the ones that were scored, so none of them learned from the
-fifth of the airports that the scores leave out. The model for current forecasts learned from every airport. Near an airport
-that was left out, a historical forecast is therefore less accurate than a current one, and its average can sit higher or
-lower. In the final test years, the wind's score is 2.04 mph at airports left out and 1.79 mph at the others. The
-temperature's scores are 2.77 and 2.66 °F.
+Two things about the past differ from a forecast today. Before September 2020 the runs come from a reforecast with five
+members, which NOAA made afterward with the model of 2020. And NBM enters only from July 2021, because its archive is short.
+
+The versions that serve issue times since July 2021 are second fits. The first fits left out a fifth of the airports, and
+the [results](results.md) are their scores. I then fitted the same years again on every airport, as for current forecasts.
+The second fits can't be scored in the same way, because no airport is left that they haven't learned from. So I compared
+the two at 41 places in cities, against past weather from `history`, in July 2022 to June 2026. Neither fit had learned from
+the dates it forecast. At the nine places whose nearest airports had been left out, the average miss of the wind on days
+three to seven fell from 2.02 to 1.78 mph, and the temperature's from 3.19 to 2.90 °F. At the other 32, both changed by
+0.03 or less.
 
 ## The local layer
 

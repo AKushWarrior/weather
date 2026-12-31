@@ -127,13 +127,21 @@ modal run jobs/gusts.py::score --name history
    modal run --detach jobs/train.py::release --development dev --final final --history history
    ```
 
-4. Write the models for forecasts from past dates, which take their stages from the previous step:
+4. Fit the models that serve issue times since July 2021 again, with no airport left out:
 
    ```bash
-   modal run --detach jobs/train.py::pasts --development dev --final final --editions editions
+   modal run --detach jobs/train.py::score --name every --seasons 2021,2022,2023,2024,2025 --variables t,wind,wet,direction --changes '{"unseen": 0.0}'
+   modal run --detach jobs/train.py::local --name every --seasons 2021,2022,2023,2024,2025 --changes '{"unseen": 0.0}'
+   modal run --detach jobs/train.py::local_directions --name every --seasons 2021,2022,2023,2024,2025 --changes '{"unseen": 0.0}'
    ```
 
-5. Fit HRRR's part for each test year from the second on, and for forecasts issued today:
+5. Write the models for forecasts from past dates, which take their stages from step 3:
+
+   ```bash
+   modal run --detach jobs/train.py::pasts --development every --final every --editions editions
+   ```
+
+6. Fit HRRR's part for each test year from the second on, and for forecasts issued today:
 
    ```bash
    modal run --detach jobs/train.py::near --only fit
@@ -145,7 +153,7 @@ The files go to the `release` folder of the volume:
 |---|---|---|
 | `pooled-1.npz` | The shared model and its scores | `train_weather_model` |
 | `atlas-1.npz` | The relief map | `train_weather_model` |
-| `past-1999-1.npz` and 12 more | The models for past issue times | `forecast_historical` |
+| `past-1984-1.npz` and 7 more, and `past-2021-2.npz` and 4 more | The models for past issue times | `forecast_historical` |
 | `history-2.npz` | The corrections of past weather | `history` |
 | `near-newest-1.npz`, and `near-2022-1.npz` and 3 more | What HRRR adds to the first two days | Forecasts issued now, and past ones since July 2022 |
 

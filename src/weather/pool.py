@@ -24,7 +24,7 @@ from .place import Sites
 from .report import KINDS, NAMES, Report
 
 #: The release that holds the fit with the default settings, and the thinned training store.
-RELEASE = "https://github.com/AKushWarrior/weather/releases/download/store-1"
+RELEASE = "https://github.com/AKushWarrior/weather/releases/download/store-2"
 FITTED = "pooled-1.npz"
 #: ``urma.relief`` and ``urma.solve_bend``, packed.
 RELIEF = "atlas-1.npz"
@@ -72,9 +72,15 @@ def serving(until: int, issue: datetime) -> int | None:
     return max(s for s in PAST if validate.season_start(s) <= hours_since(issue))
 
 
+def past_name(first: int) -> str:
+    """The file of the model for historical forecasts named ``first``, as in ``serving``. The number at the end goes up with each
+    new fit, so that a file kept from an earlier release isn't taken for it."""
+    return f"past-{first}-{2 if first in (*DEVELOPMENT, *FINAL) else 1}.npz"
+
+
 def past_model(config: TrainConfig, first: int) -> learn.Pooled:
     """The model for historical forecasts named ``first``, as in ``serving``."""
-    name = f"past-{first}-1.npz"
+    name = past_name(first)
     if config.store is not None:
         return files.load(Path(config.store) / "models" / name)
     if key_of(config) != key_of(TrainConfig()):
