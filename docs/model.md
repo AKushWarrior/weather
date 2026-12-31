@@ -168,6 +168,28 @@ hid height from the national layer and gave it back as a feature. It was found o
 the layer's temperature error at coastal places it had not seen from 1.81 to 1.80 °F. A feature of pure noise got zero
 weight in all six trials.
 
+## The weather now
+
+`current` uses the corrections of past weather on what is known at this moment. It works in five steps:
+
+1. Read two forecasts for the hours around now: the newest GEFS run and an HRRR run at least two hours old. Correct each
+   for its usual difference from airports, as for past weather, and average them with 65 percent HRRR. The result is what
+   an airport at any point is expected to read.
+2. Subtract what was expected from each airport's newest report, at the minute it was taken. Reports up to two hours old
+   count.
+3. Carry those differences to each place by kriging, from the 16 airports that say most about it, and add them to what is
+   expected there now.
+4. Add what the ground of the place does to temperature and speed, from the same local layer as past weather.
+5. Work out the chance that something is falling from the share of radar cells within about 2 km that show it and from the
+   eight nearest airports that can sense it. From a chance of 40 percent up, `falling` names rain or snow. The temperature
+   and the nearby reports decide which.
+
+The forecasts carry the change since each report, so its age matters little. An allowance for age, which gave older
+reports less weight, changed the error by less than 0.01 °F and 0.01 mph, so there is none.
+
+`wind_direction` equals `open_wind_direction`. The adjustment that `history` makes for a place was no closer to the readings
+than the direction carried from airports.
+
 ## Past weather
 
 `history` is a separate product with the same local layer. It joins several sources, because none is the best everywhere:

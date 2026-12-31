@@ -15,6 +15,7 @@ import polars as pl
 from . import (
     amount,
     cases,
+    current,
     direction,
     dist,
     drift,
@@ -26,6 +27,7 @@ from . import (
     local,
     near,
     onsite,
+    past,
     terrain,
     validate,
 )
@@ -243,6 +245,7 @@ class WeatherModel:
     def __post_init__(self):
         self._held: dict[int | None, _Served] = {}
         self._lock = Lock()
+        self._forecasts: dict[tuple, current.Expected] = {}
 
     def predict(self, target_times, issue_time: datetime | None = None, hrrr: bool = True) -> Forecast:
         """Forecast the 3-hour window that starts at each of ``target_times``, from what was known at ``issue_time``.
@@ -382,15 +385,116 @@ class WeatherModel:
         if len(hours) and cases.EPOCH + timedelta(hours=int(hours[-1])) > live.now():
             raise ValueError("history ends at the present. For a time to come, call predict")
         sites = Sites.of(self.points)
-        # What the caller's features add to a place's difference in the forecasts holds for its past as well.
-        nudge = {v: np.where(self.index[:, None] >= 0, 0.0, c - self.pooled.local[v].surface.at(sites, self.trait))
-                 for v, c in self.apart.items()}
-        out = history.reconstruct(past_weather(self.config), self.pooled.table, sites, self.trait, self.index, nudge, hours,
+        out = history.reconstruct(past_weather(self.config), self.pooled.table, sites, self.trait, self.index, self._nudge(sites), hours,
                                   wanted, gusts, hrrr)
         out["t"] += self.correction.shift
         for name in ("wind", "vector"):
             out[name] *= self.correction.ratio
         return out
+
+    def _nudge(self, sites: Sites) -> dict[str, np.ndarray]:
+        """What the caller's features add to a place's difference in the forecasts, which holds for its weather as well."""
+        return {v: np.where(self.index[:, None] >= 0, 0.0, c - self.pooled.local[v].surface.at(sites, self.trait))
+                for v, c in self.apart.items()}
+
+    def current(self) -> pl.DataFrame:
+        """The weather at this moment at each location, from the airports' newest reports, one row for each.
+
+        ``time`` is the present, in UTC. ``temperature`` is in degrees Fahrenheit and wind is in mph. ``wind_speed`` is the wind at the
+        location itself, and ``open_wind_speed`` what an airport there would measure. ``open_wind_direction`` and
+        ``wind_direction`` are equal, because what a place adds to the direction of ``history`` gained nothing here.
+
+        ``falling`` is ``"rain"``, ``"snow"``, or ``"nothing"``, where snow takes in ice, and ``falling_chance`` is the chance that anything
+        falls. They come from NOAA's radars and the reports nearby.
+
+        Every location draws on many airports. ``temperature_time`` and ``wind_time`` are when the one that counts most took its
+        reading, and ``temperature_station`` and ``wind_station`` name it. ``falling_time`` is the time of the radar's picture, or
+        null where the radars don't reach.
+
+        The first call in an hour reads two forecasts, about 35 MB in all, and takes about 10 seconds. Later ones take about one.
+        """
+        at = live.now()
+        minute, hours = (at - cases.EPOCH) / timedelta(minutes=1), current.hours_for(at - timedelta(minutes=current.OLDEST), at)
+        sites, everyone = Sites.of(self.points), Sites.of(self.pooled.table)
+        with ThreadPoolExecutor(3) as pool:
+            heard, seen = pool.submit(current.reports, self.pooled.table, at), pool.submit(current.radar, sites, at)
+            said, heard, (picture, share, covered) = self._expected(at, hours), heard.result(), seen.result()
+        carried = current.listen(self._learned(), everyone, sites, self.index, said, heard)
+        now = {v: current.between(said.points[v], hours, minute) + c.left @ c.weights for v, c in carried.items()}
+        t = now["t"] + current.between(said.warmer, hours, minute) + self.correction.shift
+        open_wind = np.maximum(now["wind"], 0)
+        wind = open_wind * current.between(said.ratio, hours, minute) * self.correction.ratio
+        turned = np.degrees(np.arctan2(*now["vector"])) % 360
+        chance, frozen = current.falling(heard, everyone, sites, (t - 32) / 1.8, minute, share, covered)
+        kind = np.where(chance < current.SAID, "nothing", np.where(frozen > 0.5, "snow", "rain"))
+        out = {"location": np.arange(len(sites)), "time": [at] * len(sites), "temperature": t, "open_wind_speed": open_wind,
+               "open_wind_direction": turned, "wind_speed": wind, "wind_direction": turned, "falling": kind, "falling_chance": chance}
+        for name, c in (("temperature", carried["t"]), ("wind", carried["wind"])):
+            most = c.report[np.abs(c.weights).argmax(0)]
+            out[f"{name}_time"] = [cases.EPOCH + timedelta(minutes=float(m)) for m in heard.minute[most]]
+            out[f"{name}_station"] = self.pooled.table["icao"].to_numpy()[heard.station[most]].astype(str)
+        out["falling_time"] = pl.Series([picture if c else None for c in covered], dtype=pl.Datetime("us"))
+        return pl.DataFrame(out).with_columns(pl.col(pl.Float32, pl.Float64).cast(pl.Float64).fill_nan(None))
+
+    def current_table(self, start: datetime, end: datetime) -> tuple[pl.DataFrame, pl.DataFrame]:
+        """What ``current`` needs besides the airports' reports, for every whole hour around ``start`` to ``end``, which can lie up to
+        a day ahead. A program with no Python can then work out the weather by itself:
+
+        1. For each airport of a location in the second table, take its newest report, and subtract what the table expects at the
+           minute of the report. Draw a straight line between whole hours. Leave out a report more than two hours old.
+        2. Multiply each difference by the airport's weight, and add the sum to what the first table expects at the location now. That
+           gives ``temperature``, ``open_wind_speed``, ``open_wind_to_east``, and ``open_wind_to_north``.
+        3. Multiply ``open_wind_speed`` by ``wind_ratio`` to get ``wind_speed``.
+
+        The first table has a row for each ``location`` and ``time``, and the second for each ``location``, ``station``, and ``time``. The
+        weights suit the airports that report when the table is made. A table made 6 hours ahead has a slightly larger miss.
+        """
+        at, first, last = live.now(), _utc(start), _utc(end)
+        if last < first:
+            raise ValueError(f"the end ({end}) is before the start ({start})")
+        if not at - timedelta(hours=3) <= first or last > at + timedelta(days=1):
+            raise ValueError("current_table covers the present and the day ahead")
+        hours = current.hours_for(first, last)
+        around = current.hours_for(min(first, at - timedelta(minutes=current.OLDEST)), max(last, at))
+        sites, everyone, table = Sites.of(self.points), Sites.of(self.pooled.table), self.pooled.table
+        heard, said = current.reports(table, at), self._expected(at, around)
+        carried, rows = current.listen(self._learned(), everyone, sites, self.index, said, heard), np.searchsorted(around, hours)
+        when, n = [cases.EPOCH + timedelta(hours=int(h)) for h in hours], len(sites)
+        there = lambda x: x[..., rows, :].reshape(*x.shape[:-2], -1)
+        points = pl.DataFrame({
+            "location": np.tile(np.arange(n), len(hours)), "time": [w for w in when for _ in range(n)],
+            "temperature": there(said.points["t"] + said.warmer + self.correction.shift), "open_wind_speed": there(said.points["wind"]),
+            "open_wind_to_east": -there(said.points["vector"])[0], "open_wind_to_north": -there(said.points["vector"])[1],
+            "wind_ratio": there(said.ratio * self.correction.ratio)})
+        weight = {v: np.zeros((len(table), n)) for v in carried}
+        for v, c in carried.items():
+            weight[v][heard.station[c.report]] = c.weights
+        station, place = np.nonzero(sum(np.abs(w) for w in weight.values()) > 1e-4)
+        airports = pl.concat([pl.DataFrame({
+            "location": place, "station": table["icao"].to_numpy()[station].astype(str), "time": [w] * len(place),
+            "temperature": said.airports["t"][k, station], "wind_speed": said.airports["wind"][k, station],
+            "wind_to_east": -said.airports["vector"][0, k, station], "wind_to_north": -said.airports["vector"][1, k, station],
+            "temperature_weight": weight["t"][station, place], "wind_speed_weight": weight["wind"][station, place],
+            "wind_direction_weight": weight["vector"][station, place]}) for k, w in zip(rows, when)])
+        clean = pl.col(pl.Float32, pl.Float64).cast(pl.Float64).fill_nan(None)
+        return points.with_columns(clean).sort("location", "time"), airports.with_columns(clean).sort("location", "station", "time")
+
+    def _learned(self) -> dict[str, past.Past]:
+        from .pool import past_weather
+
+        return past_weather(self.config)
+
+    def _expected(self, at: datetime, hours: np.ndarray) -> current.Expected:
+        """What the newest forecasts say at ``hours``. The last few answers are kept, because a run lasts an hour."""
+        run, newest = current.runs(at)
+        key = run, newest, int(hours[0]), int(hours[-1])
+        with self._lock:
+            if key not in self._forecasts:
+                sites = Sites.of(self.points)
+                made = current.expected(self._learned(), Sites.of(self.pooled.table), sites, self.trait, self.index, self._nudge(sites),
+                                        hours, run, newest)
+                self._forecasts = dict([*self._forecasts.items()][-3:]) | {key: made}
+            return self._forecasts[key]
 
     def _places(self, asks: pl.DataFrame, when: str) -> np.ndarray:
         lacks = {"location", when} - set(asks.columns)

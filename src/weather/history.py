@@ -137,12 +137,6 @@ def _open(made: Past, coarse: str, table: pl.DataFrame, sites: Sites, index: np.
     return seen, guess, said
 
 
-def _mean(shares: dict[str, float], values: dict[str, np.ndarray]) -> np.ndarray:
-    """The weighted mean of several sources, or the first of them alone where another has nothing."""
-    whole = sum(share * values[source] for source, share in shares.items())
-    return np.where(np.isfinite(whole), whole, values[next(iter(shares))])
-
-
 def _one(learned: dict[str, Past], coarse: str, year: int, table: pl.DataFrame, sites: Sites, trait: np.ndarray, index: np.ndarray,
          nudge: dict[str, np.ndarray], hours: np.ndarray, wanted: np.ndarray, gusts: bool, with_hrrr: bool) -> dict:
     """``reconstruct`` within one year and one coarse analysis."""
@@ -169,7 +163,7 @@ def _one(learned: dict[str, Past], coarse: str, year: int, table: pl.DataFrame, 
             raw, raw_from = np.where(there[:, None], new["gust"][:, :n], raw), np.where(there, "HRRR", raw_from)
     # Hours without HRRR name only the source that is left.
     named = lambda shares: np.where(there, "+".join(shares), next(iter(shares))).astype(object)
-    over = {v: _mean(open_shares, {k: g[0][v] for k, g in given.items()}) for v in names}
+    over = {v: past.mean_of(open_shares, {k: g[0][v] for k, g in given.items()}) for v in names}
     out = {"open": over["wind"], "open_vector": over["vector"], "open_from": named(open_shares)}
     if gusts:
         # Each is corrected by itself, and a gust is no weaker than the wind.
@@ -198,9 +192,9 @@ def _one(learned: dict[str, Past], coarse: str, year: int, table: pl.DataFrame, 
             if with_hrrr and v == "wind":
                 shares = {"AORC": 1 - 2 * _BESIDE_AORC, coarse: _BESIDE_AORC, "HRRR": _BESIDE_AORC}
         made = {source: place(source, v) for source in shares}
-        out[v], out[f"{v}_from"] = _mean(shares, made), named(shares)
+        out[v], out[f"{v}_from"] = past.mean_of(shares, made), named(shares)
         if v == "wind":
-            out["vector"] = _mean(shares, {k: np.where(index >= 0, given[k][0]["vector"], learned[k].turned(given[k][1]) * made[k])
+            out["vector"] = past.mean_of(shares, {k: np.where(index >= 0, given[k][0]["vector"], learned[k].turned(given[k][1]) * made[k])
                                            for k in shares})
     # At a station, its own reading stands wherever there is one.
     own = np.flatnonzero(index >= 0)

@@ -287,6 +287,55 @@ scored it on the runs of 2020, at stations it trained on.
 | Chance of precipitation | 0.281 | 0.476 | 0.236 | 0.232 |
 | Precipitation, 0.01 inch | 1.067 | 1.343 | 0.997 | 0.984 |
 
+## The weather now
+
+These are the errors of `current` at stations left out, beside those of the nearest airport's newest report as it stands.
+The test takes 320 hours in July 2022 to June 2024 and uses only the forecasts and reports that were out at each. A
+station was left out together with the airports around it, so the nearest report often came from far away. The first rows
+of each group cover the airports that had another within 50 km. Direction is scored at 10 mph or more.
+
+| What | Stations | Number | Mean distance, km | Nearest report | `current` | Difference |
+|---|---|---|---|---|---|---|
+| Temperature, °F | Airports within 50 km of another | 50 | 39 | 2.53 | 1.57 | -0.96 [-1.01, -0.91] |
+| Temperature, °F | Airports | 462 | 108 | 4.98 | 1.96 | -3.03 [-3.09, -2.96] |
+| Temperature, °F | Mounted to a standard | 71 | 120 | 8.54 | 2.64 | -5.90 [-6.08, -5.75] |
+| Temperature, °F | City air monitors | 23 | 123 | 5.77 | 1.99 | -3.78 [-3.98, -3.56] |
+| Temperature, °F | Other networks | 278 | 113 | 6.03 | 2.42 | -3.61 [-3.68, -3.54] |
+| Open wind speed, mph | Airports within 50 km of another | 50 | 39 | 2.90 | 2.29 | -0.61 [-0.66, -0.57] |
+| Open wind speed, mph | Airports | 460 | 108 | 3.99 | 2.69 | -1.31 [-1.35, -1.26] |
+| Wind speed, mph | Mounted to a standard | 69 | 121 | 4.79 | 2.45 | -2.34 [-2.42, -2.26] |
+| Wind speed, mph | City air monitors | 22 | 140 | 3.57 | 1.84 | -1.73 [-1.81, -1.64] |
+| Open wind direction, degrees | Airports within 50 km of another | 50 | 39 | 22.2 | 14.3 | -7.9 [-8.8, -7.1] |
+| Open wind direction, degrees | Airports | 460 | 109 | 34.2 | 15.7 | -18.4 [-19.2, -17.7] |
+| Wind direction, degrees | Mounted to a standard | 61 | 125 | 53.2 | 21.0 | -32.2 [-34.3, -30.1] |
+| Wind direction, degrees | City air monitors | 20 | 132 | 39.7 | 12.5 | -27.2 [-33.5, -22.3] |
+
+The age of the reports matters much more to the nearest report than to `current`. This table has the misses at the
+airports within 50 km of another, when nothing newer than a given age could be used. Most airports report once an hour, so the
+report used was older than that on average.
+
+| No report newer than | Mean age of the report | Temperature, °F: nearest | `current` | Open wind, mph: nearest | `current` | Direction, degrees: nearest | `current` |
+|---|---|---|---|---|---|---|---|
+| 5 minutes | 30 minutes | 2.53 | 1.57 | 2.90 | 2.29 | 22.2 | 14.3 |
+| 30 minutes | 49 minutes | 2.72 | 1.60 | 2.92 | 2.30 | 22.9 | 14.5 |
+| 60 minutes | 75 minutes | 3.14 | 1.64 | 3.02 | 2.31 | 23.8 | 14.4 |
+| 120 minutes | 135 minutes | 4.25 | 1.75 | 3.26 | 2.36 | 26.1 | 14.7 |
+
+The rule for `falling` was fitted on hours from July 2021 to June 2023. This table tests it on 160 hours in July 2023 to June
+2024, against 506,012 reports of airports that can sense rain and snow. Each airport was judged from the reports of
+others. Something was falling in 6.3 percent of the reports.
+
+| Source | Caught | False alarms, of those raised | Wrong in 100 reports |
+|---|---|---|---|
+| Nearest airport's report | 58% | 44% | 5.5 |
+| Radar alone | 69% | 27% | 3.6 |
+| `current` | 73% | 27% | 3.4 |
+
+When something fell, `current` told rain from snow in 96 percent of the reports.
+
+HRRR takes in airports' reports as it starts, which might flatter the scores at airports. City air monitors are the fairer
+test.
+
 ## Past weather
 
 These are the errors of `history` at stations left out, in July 2021 to June 2024: the mean absolute gap from the

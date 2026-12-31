@@ -106,6 +106,13 @@ modal run jobs/gusts.py::fit
 modal run jobs/gusts.py::score --name history
 ```
 
+These commands collect what was known at a sample of hours and score the weather of the moment at stations left out:
+
+```bash
+modal run --detach jobs/current.py::read
+modal run --detach jobs/current.py::score --name history
+```
+
 ## Write the files callers download
 
 1. Fit the corrections of past weather on every year:
@@ -154,7 +161,7 @@ The files go to the `release` folder of the volume:
 | `pooled-1.npz` | The shared model and its scores | `train_weather_model` |
 | `atlas-1.npz` | The relief map | `train_weather_model` |
 | `past-1984-1.npz` and 7 more, and `past-2021-2.npz` and 4 more | The models for past issue times | `forecast_historical` |
-| `history-2.npz` | The corrections of past weather | `history` |
+| `history-2.npz` | The corrections of past weather | `history`, `current` |
 | `near-newest-1.npz`, and `near-2022-1.npz` and 3 more | What HRRR adds to the first two days | Forecasts issued now, and past ones since July 2022 |
 
 To use a store on your own disk, copy the volume and pass its folder:

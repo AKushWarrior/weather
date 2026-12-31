@@ -51,6 +51,21 @@ def decode_flat(message: bytes) -> np.ndarray:
     return out
 
 
+def decode_mosaic(message: bytes) -> np.ndarray:
+    """One GRIB2 message on a regional grid of latitude and longitude as ``(rows, columns)``, north to south and eastward from its
+    northwest corner."""
+    import eccodes
+
+    handle = eccodes.codes_new_from_message(message)
+    try:
+        columns, rows = eccodes.codes_get(handle, "Ni"), eccodes.codes_get(handle, "Nj")
+        if eccodes.codes_get(handle, "jScansPositively"):
+            raise ValueError("expected a grid that runs south")
+        return eccodes.codes_get_values(handle).reshape(rows, columns).astype(np.float32)
+    finally:
+        eccodes.codes_release(handle)
+
+
 @dataclass(frozen=True)
 class Sampler:
     """Bilinear reads of a global grid at ``n`` points and at each point's four neighbors.

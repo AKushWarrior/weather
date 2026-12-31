@@ -207,6 +207,31 @@ class Airports:
             out |= ((reports < NEAREST) & wanted).any(0)
         return out
 
+    def _own(self, variable: str, to: Sites, same: np.ndarray | None) -> np.ndarray:
+        """The airport learned from that each point is at, or -1."""
+        who = self.stations[variable]
+        at = np.full(len(to), -1) if same is None else np.asarray(same)
+        spot = np.minimum(np.searchsorted(who, at), len(who) - 1)
+        return np.where(who[spot] == at, spot, -1)
+
+    def _usually(self, variable: str, to: Sites, guess: np.ndarray, speed: np.ndarray, hours: np.ndarray, own: np.ndarray) -> np.ndarray:
+        kernel = self.usual[variable]
+        there = kernel.weights(to)[0] @ kernel.values
+        there[own >= 0] = kernel.values[own[own >= 0]]
+        return usual(variable, guess, hours, speed, to.longitude, there)
+
+    def expected(self, variable: str, to: Sites, guess: np.ndarray, speed: np.ndarray, hours: np.ndarray, same: np.ndarray | None = None,
+                 ) -> np.ndarray:
+        """``at`` before any airport is heard from."""
+        out = self._usually(variable, to, guess, speed, hours, self._own(variable, to, same))
+        return np.maximum(out, 0) if variable in _SPEEDS else out
+
+    def expected_there(self, variable: str, everyone: Sites, guess: np.ndarray, speed: np.ndarray, hours: np.ndarray) -> np.ndarray:
+        """What each airport of ``everyone`` is expected to read. One that was not learned from is NaN."""
+        who, out = self.stations[variable], np.full_like(guess, np.nan)
+        out[..., who] = usual(variable, guess[..., who], hours, speed[:, who], everyone.longitude[who], self.usual[variable].values)
+        return out
+
     def at(self, variable: str, to: Sites, guess: np.ndarray, speed: np.ndarray, hours: np.ndarray, near: np.ndarray,
            guess_near: np.ndarray, speed_near: np.ndarray, seen_near: np.ndarray, same: np.ndarray | None = None,
            nearest: int = NEAREST) -> np.ndarray:
@@ -215,13 +240,10 @@ class Airports:
         kernel, who = self.usual[variable], self.stations[variable]
         near_too = np.flatnonzero(np.isin(near, who))
         spot = np.searchsorted(who, near[near_too])
-        at = np.full(len(to), -1) if same is None else same
-        own = np.array([int(np.searchsorted(who, s)) if s in set(who.tolist()) else -1 for s in at])
+        own = self._own(variable, to, same)
         sites, pick = kernel.sites[spot], lambda x: x[..., near_too]
-        there = kernel.weights(to)[0] @ kernel.values
-        there[own >= 0] = kernel.values[own[own >= 0]]
         left = pick(seen_near) - usual(variable, pick(guess_near), hours, pick(speed_near), sites.longitude, kernel.values[spot])
-        out = usual(variable, guess, hours, speed, to.longitude, there)
+        out = self._usually(variable, to, guess, speed, hours, own)
         place = {int(s): i for i, s in enumerate(spot)}
         out = out + carry_hours(left, self.hourly[variable], sites, to, np.array([place.get(int(s), -1) for s in own]), nearest)
         return np.maximum(out, 0) if variable in _SPEEDS else out
@@ -283,6 +305,12 @@ class Past:
         flat = vector.reshape(2, -1)
         _, eta = direction.of_analysis(np.nan_to_num(flat).astype(float), self.needle)
         return np.where(np.isfinite(flat).all(0), direction.unit(eta) * direction.resultant(np.hypot(*eta)), np.nan).reshape(vector.shape)
+
+
+def mean_of(shares: dict[str, float], values: dict[str, np.ndarray]) -> np.ndarray:
+    """The weighted mean of several sources, or the first of them alone where another has nothing."""
+    whole = sum(share * values[source] for source, share in shares.items())
+    return np.where(np.isfinite(whole), whole, values[next(iter(shares))])
 
 
 def plain(values: np.ndarray) -> dict[str, np.ndarray]:

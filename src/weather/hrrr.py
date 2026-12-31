@@ -26,6 +26,8 @@ FIRST = datetime(2014, 8, 1)
 #: The first runs of the second, third, and fourth versions.
 VERSIONS = (datetime(2016, 8, 23, 12), datetime(2018, 7, 12, 12), datetime(2020, 12, 2, 12))
 GRID = Lambert(1059, 1799, 21.138123, -122.719528, 38.5, -97.5, 3000.0, 6371229.0)
+#: Every run goes at least this many hours ahead.
+LAST_STEP = 18
 _EPOCH = datetime(1970, 1, 1)
 _FIELDS = (":TMP:2 m above ground:", ":UGRD:10 m above ground:", ":VGRD:10 m above ground:", ":GUST:surface:")
 
@@ -62,6 +64,18 @@ def read(run: datetime, step: int, wanted: tuple[str, ...]) -> list[np.ndarray] 
         return [decode_flat(net.get(url, span)) for span in net.spans(net.get(url + ".idx").decode(), wanted)]
     except net.NotFound:
         return None
+
+
+def newest_run(at: datetime) -> datetime:
+    """The newest run that is complete to ``LAST_STEP`` at ``at``."""
+    run = at.replace(minute=0, second=0, microsecond=0)
+    for back in range(1, 13):
+        try:
+            net.get(_url(run - timedelta(hours=back), LAST_STEP) + ".idx")
+            return run - timedelta(hours=back)
+        except net.NotFound:
+            continue
+    raise LookupError(f"NOAA holds no complete HRRR run from the 12 hours before {at:%Y-%m-%d %H:%M} UTC")
 
 
 def _before(hour: int, lead: int) -> datetime:

@@ -1,10 +1,11 @@
 # weather
 
 This Python library trains a weather model for the places you name. You give latitudes and longitudes in the lower 48
-states, and features of those places if you have them. You get a model that does two things:
+states, and features of those places if you have them. You get a model that does three things:
 
 - It forecasts temperature, wind speed, wind direction, and precipitation, from about 6 hours to 15 days ahead. Each
   forecast is a full probability distribution. It can also forecast from a past date, as it would have looked then.
+- It gives the weather at each place at this moment, from airports' newest reports, forecasts, and radar.
 - It reconstructs past weather at each place by the hour, back to 1979.
 
 The data is open, you need no account or key, and commercial use is free. Most of it comes from the National Oceanic and
@@ -40,7 +41,8 @@ pip install https://github.com/AKushWarrior/weather/archive/refs/heads/main.zip
 
 The first call downloads the shared model and a relief map of the country (97 MB together) to `~/.cache/weather`. To
 keep them elsewhere, set the `WEATHER_CACHE` environment variable. Other parts come when you first use them: 17 MB for a
-forecast of the next two days, 14 to 49 MB for a forecast from a past date, and 39 MB for past weather.
+forecast of the next two days, 14 to 49 MB for a forecast from a past date, and 39 MB for
+past weather and the weather now.
 
 These files come from the [`store-2` release](https://github.com/AKushWarrior/weather/releases/tag/store-2). To build them
 yourself, follow the [guide to training](docs/training.md).
@@ -78,6 +80,37 @@ A forecast also reads NOAA's 3 km model, the High-Resolution Rapid Refresh (HRRR
 after the start of the global model's run, or about a day and a half after you ask. In this example, 12 of the 16 times
 have it. It is the largest download: 430 MB here, beside 220 MB for everything else, and 30 seconds longer. To do
 without it, pass `hrrr=False`. The `forecast_from` column of the table names the sources of each row.
+
+## The weather now
+
+`current` returns one row for each place: the temperature, both winds, and whether rain or snow is falling.
+
+```python
+model.current()
+```
+
+Airports report at least once an hour, and many report every 20 minutes. The call takes each airport's newest report and
+measures how far it is from what two forecasts expected there at that minute. It then carries those differences to your
+place, so a report from half an hour ago still counts for the change since. `falling` comes from NOAA's radars, which
+publish a new picture every two minutes, and from the reports nearby.
+
+I tested it in July 2022 to June 2024 at stations left out of its training, with an airport's report within 50 km:
+
+| Miss at airports, on average | `current` | Nearest airport's report |
+|---|---|---|
+| Temperature | 1.6 °F | 2.5 °F |
+| Wind speed | 2.3 mph | 2.9 mph |
+| Wind direction, at 10 mph or more | 14 degrees | 22 degrees |
+
+Farther from an airport the gap widens. At city air monitors whose nearest usable report was 120 km away, `current` missed
+the temperature by 2.0 °F and the nearest report by 5.8.
+
+The first call of the hour reads two forecasts and takes about 10 seconds. Later calls take about one. The columns that
+end in `_time` say when the readings behind each value were taken.
+
+A program that can't run Python can use `model.current_table(start, end)`. It returns, for each hour up to a day ahead,
+what the forecasts expect at your places and at the airports around them, and the weight of each airport. The program then
+needs only the airports' reports and the arithmetic that the method's docstring gives.
 
 ## Forecast from a past date
 
@@ -200,6 +233,7 @@ The forecasts and most of the readings come from NOAA:
 - Hourly station readings from the Global Historical Climatology Network (GHCNh) and the National Weather Service API
 - The UnRestricted Mesoscale Analysis (URMA) and the Analysis of Record for Calibration (AORC)
 - The Meteorological Assimilation Data Ingest System (MADIS), which gathers other networks' stations
+- Airports' newest reports from the Aviation Weather Center, and radar from the Multi-Radar/Multi-Sensor System (MRMS)
 
 Past weather also uses ERA5, from the copy that the National Center for Atmospheric Research keeps. It contains modified
 Copernicus Climate Change Service information. Neither the European Commission nor the European Centre for Medium-Range
